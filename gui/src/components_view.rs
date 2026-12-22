@@ -388,7 +388,7 @@ impl ControlPanelView {
                                 })
                                 .unwrap_or_default();
                             panel.components.last_warnings = warnings;
-                            panel.components.issues.clear();
+                            panel.components.issues.retain(|issue| issue.id != id);
                             let msg = format!("组件 {id} 已通过官方 SHA-256 校验并安装。");
                             panel.components.banner = Some((
                                 if panel.components.last_warnings.is_empty() {
@@ -571,7 +571,7 @@ impl ControlPanelView {
                             .unwrap_or_default();
                         let matched = val["data"]["checksum_matched"].as_bool();
                         panel.components.last_warnings = warnings;
-                        panel.components.issues.clear();
+                        panel.components.issues.retain(|issue| issue.id != id);
                         panel.settings.modal = None;
                         let summary = if matched == Some(false) {
                             format!("组件 {id} 已离线导入（提示：校验和与清单固定版本不同，请确认来源）。")
@@ -649,6 +649,221 @@ impl ControlPanelView {
         cx.notify();
     }
 
+    pub(crate) fn render_cli_integration_card(
+        &self,
+        palette: PanelPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mono = cx.theme().mono_font_family.clone();
+        let app_enabled = self.active_modules().app;
+        let cli_info = self.cli_integration.as_ref();
+        let (auth_tone, auth_label) = cli_info
+            .map(crate::model::CliIntegrationInfo::cli_auth_badge)
+            .unwrap_or((SemanticTone::Neutral, "正在读取"));
+        let cli_path_display = cli_info
+            .map(|c| {
+                if !c.shim_path.is_empty() {
+                    c.shim_path.clone()
+                } else {
+                    c.cli_path.clone()
+                }
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "ag-cli.exe".to_string());
+        let pebrel_cmd = cli_info
+            .map(|c| c.pebrel_command.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("\"{cli_path_display}\""));
+        let login_cmd = cli_info
+            .map(|c| c.login_command.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "ag-cli.exe --ag-no-server login --no-browser".to_string());
+        let pebrel_copy = pebrel_cmd.clone();
+        let login_copy = login_cmd.clone();
+        let portable_desc = cli_info
+            .map(|c| {
+                if c.portable_enabled {
+                    if c.force_file_token_storage {
+                        "便携模式 · 文件令牌存储（CLI 与桌面端凭据相互独立，首次需单独授权）"
+                    } else {
+                        "便携模式 · 沿用系统凭据库"
+                    }
+                } else {
+                    "标准模式 · 沿用系统用户目录与凭据库"
+                }
+            })
+            .unwrap_or("正在读取 CLI 集成与授权状态…");
+
+        v_flex()
+            .id("card-cli-integration")
+            .role(Role::Region)
+            .aria_label("命令行与外部终端集成")
+            .test_support()
+            .w_full()
+            .p(px(16.))
+            .gap(px(10.))
+            .rounded(px(8.))
+            .bg(palette.surface)
+            .border_1()
+            .border_color(palette.border_default)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(palette.text_primary)
+                                            .child("命令行与外部终端（Pebrel）集成"),
+                                    )
+                                    .when(!app_enabled, |this| {
+                                        this.child(Self::render_status_badge(
+                                            "cli-pure-mode-pill",
+                                            SemanticTone::Info,
+                                            "纯 CLI 模式",
+                                            palette,
+                                        ))
+                                    })
+                                    .child(Self::render_status_badge(
+                                        "cli-auth-status-badge",
+                                        auth_tone,
+                                        auth_label,
+                                        palette,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_secondary)
+                                    .child(portable_desc),
+                            ),
+                    )
+                    .child(
+                        Self::build_button(
+                            "btn-cli-refresh",
+                            if self.cli_integration_loading {
+                                "刷新中…"
+                            } else {
+                                "刷新 CLI 状态"
+                            },
+                            PanelBtnStyle::Secondary,
+                            !self.cli_integration_loading,
+                            palette,
+                            cx,
+                            cx.listener(|this, _, _, cx| this.reload_cli_integration(cx)),
+                        )
+                        .accessibility_id("settings.components.cli_refresh"),
+                    ),
+            )
+            .child(div().w_full().h(px(1.)).bg(palette.hairline))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.text_muted)
+                                    .child("外部终端 / Pebrel 入口路径"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono.clone())
+                                    .text_size(px(11.))
+                                    .text_color(palette.text_primary)
+                                    .child(cli_path_display),
+                            ),
+                    )
+                    .child(
+                        Self::build_button(
+                            "btn-cli-copy-pebrel",
+                            "复制 Pebrel 入口",
+                            PanelBtnStyle::Secondary,
+                            true,
+                            palette,
+                            cx,
+                            cx.listener(move |this, _, _, cx| {
+                                this.copy_cli_snippet(pebrel_copy.clone(), "Pebrel 入口命令", cx);
+                            }),
+                        )
+                        .accessibility_id("settings.components.cli_copy_pebrel"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.text_muted)
+                                    .child("受控代理下首次 CLI 授权命令"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono)
+                                    .text_size(px(11.))
+                                    .text_color(palette.text_primary)
+                                    .child(login_cmd),
+                            ),
+                    )
+                    .child(
+                        Self::build_button(
+                            "btn-cli-copy-login",
+                            "复制登录命令",
+                            PanelBtnStyle::Secondary,
+                            true,
+                            palette,
+                            cx,
+                            cx.listener(move |this, _, _, cx| {
+                                this.copy_cli_snippet(login_copy.clone(), "CLI 登录命令", cx);
+                            }),
+                        )
+                        .accessibility_id("settings.components.cli_copy_login"),
+                    ),
+            )
+            .when_some(self.cli_copied_notice.as_ref(), |this, notice| {
+                this.child(
+                    div()
+                        .id("cli-copied-notice")
+                        .role(Role::Status)
+                        .aria_label(notice.clone())
+                        .test_support()
+                        .text_size(px(11.))
+                        .text_color(palette.success_fg)
+                        .child(notice.clone()),
+                )
+            })
+    }
+
     pub(crate) fn render_tab_components(
         &self,
         palette: PanelPalette,
@@ -658,6 +873,7 @@ impl ControlPanelView {
         let net_mode = self.settings.draft.bootstrap_network_mode.as_str();
         let locked = self.settings.is_busy() || self.settings.is_corrupted();
         let comp_busy = self.components.is_busy();
+        let app_enabled = self.active_modules().app;
 
         let mut component_rows = Vec::with_capacity(self.components.components.len());
         for (idx, row) in self.components.components.iter().enumerate() {
@@ -669,6 +885,7 @@ impl ControlPanelView {
             .test_support()
             .w_full()
             .gap(px(12.))
+            .child(self.render_cli_integration_card(palette, cx))
             .child(
                 v_flex()
                     .id("card-bootstrap-network")
@@ -955,9 +1172,15 @@ impl ControlPanelView {
                                 if !self.components.loaded {
                                     "正在加载"
                                 } else if self.components.ready_for_launch {
-                                    "必需组件已就绪"
-                                } else {
+                                    if app_enabled {
+                                        "必需组件已就绪"
+                                    } else {
+                                        "纯 CLI 核心与命令行已就绪"
+                                    }
+                                } else if app_enabled {
                                     "缺少必需组件"
+                                } else {
+                                    "纯 CLI 模式缺少核心或命令行"
                                 },
                                 palette,
                             )),
@@ -1327,5 +1550,28 @@ mod tests {
         })))
         .unwrap();
         assert!(!st.ready_for_launch);
+    }
+
+    #[test]
+    fn retain_issue_clears_only_target_component_diagnostic() {
+        let mut st = RuntimeComponentsState {
+            issues: vec![
+                ComponentIssue {
+                    id: "mihomo".into(),
+                    code: "MISSING".into(),
+                    message: "mihomo missing".into(),
+                },
+                ComponentIssue {
+                    id: "cli".into(),
+                    code: "HASH_MISMATCH".into(),
+                    message: "cli checksum mismatch".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let installed_id = "mihomo";
+        st.issues.retain(|issue| issue.id != installed_id);
+        assert_eq!(st.issues.len(), 1);
+        assert_eq!(st.issues[0].id, "cli");
     }
 }

@@ -255,15 +255,23 @@ impl ControlPanelView {
         }
 
         if !self.accounts_probe_timer_active() {
+            self.accounts_probe_timer_gen = self.accounts_probe_timer_gen.wrapping_add(1);
             self._accounts_probe_timer = None;
         } else if self._accounts_probe_timer.is_none() {
+            self.accounts_probe_timer_gen = self.accounts_probe_timer_gen.wrapping_add(1);
+            let timer_gen = self.accounts_probe_timer_gen;
             self._accounts_probe_timer = Some(cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(Duration::from_secs(5)).await;
                     let keep_going = match this.upgrade() {
                         Some(entity) => entity.update(cx, |panel, cx| {
+                            if panel.accounts_probe_timer_gen != timer_gen {
+                                return false;
+                            }
                             let active = panel.accounts_probe_timer_active();
                             if !active {
+                                panel.accounts_probe_timer_gen =
+                                    panel.accounts_probe_timer_gen.wrapping_add(1);
                                 panel._accounts_probe_timer = None;
                                 return false;
                             }
@@ -631,6 +639,9 @@ impl ControlPanelView {
     fn set_usage_sub_view(&mut self, view: UsageSubView, cx: &mut Context<Self>) {
         if self.usage.sub_view != view {
             self.usage.sub_view = view;
+            if view == UsageSubView::Accounts && self.cli_integration.is_none() {
+                self.reload_cli_integration(cx);
+            }
             cx.notify();
         }
     }

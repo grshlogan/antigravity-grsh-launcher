@@ -192,6 +192,7 @@ fn theme_switcher_toggles_between_dark_and_light(cx: &mut TestAppContext) {
 
 fn all_modules_enabled() -> ag_settings::Modules {
     ag_settings::Modules {
+        app: true,
         hotspot: true,
         firefox: true,
         langpack: true,
@@ -3304,11 +3305,8 @@ fn modules_gating_hides_hotspot_and_firefox_by_default_and_surfaces_after_save(
 ) {
     let disk = Arc::new(Mutex::new(Settings::default()));
     let disk_clone = Arc::clone(&disk);
-    let (handle, _view, _calls) = open_test_panel_with_settings(
-        cx,
-        DEFAULT_WINDOW_WIDTH,
-        DEFAULT_WINDOW_HEIGHT,
-        move |action, payload| {
+    let (handle, _view, _calls) =
+        open_test_panel_with_settings(cx, DEFAULT_WINDOW_WIDTH, 1100.0, move |action, payload| {
             let mut s = disk_clone.lock().unwrap();
             match action {
                 "GetSettings" => {
@@ -3347,8 +3345,7 @@ fn modules_gating_hides_hotspot_and_firefox_by_default_and_surfaces_after_save(
                 })),
                 _ => Ok(json!({ "ok": true, "data": [] })),
             }
-        },
-    );
+        });
 
     // Default: both optional modules are OFF -> hidden on Overview and in Settings tabs.
     cx.update_window(handle, |_, window, cx| {
@@ -3915,4 +3912,428 @@ fn settings_local_parse_redacts_proxy_credentials_and_blocks_placeholder_overwri
             .any(|(action, _)| action == "UpdateSettings"),
         "neither LOCAL_PARSE case may dispatch UpdateSettings"
     );
+}
+
+#[gpui_kit::test]
+fn pure_cli_mode_hides_app_and_shows_cli_integration_card(cx: &mut TestAppContext) {
+    let pure_cli_modules = ag_settings::Modules {
+        app: false,
+        hotspot: false,
+        firefox: false,
+        langpack: true,
+        usage: true,
+    };
+    let settings = Settings {
+        modules: pure_cli_modules.clone(),
+        ..Default::default()
+    };
+    let (handle, view, _calls) =
+        open_test_panel_with_settings(cx, 1280.0, 1100.0, move |action, _payload| match action {
+            "GetSettings" => Ok(json!({
+                "ok": true,
+                "message": "ok",
+                "data": {
+                    "requested": { "settings": settings, "revision": "abcdef0123456789" },
+                    "effective": settings,
+                    "error": null,
+                    "pending_restart": false
+                }
+            })),
+            "GetIntegrity" => Ok(json!({ "ok": true, "data": [] })),
+            "ListProfiles" => Ok(json!({ "ok": true, "data": [] })),
+            "ListProxyProfiles" => Ok(json!({ "ok": true, "data": [] })),
+            "GetRuntimeComponents" => Ok(json!({
+                "ok": true,
+                "data": {
+                    "components": [],
+                    "ready_for_launch": true,
+                    "missing_required": []
+                }
+            })),
+            "GetCliIntegration" => Ok(json!({
+                "ok": true,
+                "data": {
+                    "shim_path": "ag-cli.exe",
+                    "shim_present": true,
+                    "cli_path": "runtime/cli/agy.exe",
+                    "cli_present": true,
+                    "portable_enabled": true,
+                    "portable_home_dir": "data/antigravity-home",
+                    "force_file_token_storage": true,
+                    "app_module_enabled": false,
+                    "proxy_running": true,
+                    "cli_auth_state": "not_signed_in",
+                    "cli_token_file_present": false,
+                    "login_command": "\"ag-cli.exe\" --ag-no-server login --no-browser",
+                    "pebrel_command": "\"ag-cli.exe\""
+                }
+            })),
+            _ => Ok(json!({ "ok": true, "data": {} })),
+        });
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |panel, cx| {
+            panel.set_modules_for_test(pure_cli_modules.clone(), cx);
+            panel.apply_event(
+                Event::Status(Ok(CoreStatus {
+                    app_module_enabled: false,
+                    cli_ready: true,
+                    proxy_running: true,
+                    listeners_ready: true,
+                    ..CoreStatus::default()
+                })),
+                window,
+                cx,
+            );
+            panel.reload_cli_integration(cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("service-row-app").is_none());
+        assert!(window.try_find("service-row-langpack").is_none());
+        assert!(window.try_find("service-row-cli-mode").is_some());
+        assert!(window.try_find("btn-overview-cli-copy-pebrel").is_some());
+        assert!(window.try_find("btn-overview-cli-copy-login").is_some());
+
+        view.update(cx, |panel, cx| {
+            panel.goto_settings_tab(SettingsTab::General, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("settings-tab-langpack").is_none());
+        assert!(window.try_find("switch-module-app").is_some());
+
+        view.update(cx, |panel, cx| {
+            panel.goto_settings_tab(SettingsTab::Components, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("card-cli-integration").is_some());
+        assert!(window.try_find("cli-pure-mode-pill").is_some());
+        assert!(window.try_find("cli-auth-status-badge").is_some());
+        assert!(window.try_find("btn-cli-copy-pebrel").is_some());
+        assert!(window.try_find("btn-cli-copy-login").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn solo_exact_mode_bar_and_non_family_account_visibility(cx: &mut TestAppContext) {
+    let (mut dash, _) = antigravity_panel::usage_state::sample_mock_dashboard();
+    let ledger = dash.ledger.as_mut().expect("mock ledger");
+    ledger.accounts.clear();
+    ledger
+        .accounts
+        .push(antigravity_panel::model::UsageAccountSummary {
+            id: "ultra-fam".into(),
+            label: "Ultra 家庭组".into(),
+            tier: "ultra".into(),
+            is_family_pool: true,
+            share_budget_pct: 50.0,
+            is_currently_solo: true,
+            active_solo_window_id: Some("sw-1".into()),
+            manual_weekly_pool_usd: Some(2400.0),
+            effective_manual_weekly_pool_usd: 2400.0,
+            family_share_5h_bucket: Some("gemini".into()),
+            family_share_5h: Some(antigravity_panel::model::UsageFamilyShare {
+                window: "5h".into(),
+                pool_used_delta_pct: 20.0,
+                my_est_pct: 20.0,
+                others_est_pct: 0.0,
+                budget_pct: 50.0,
+                level: "ok".into(),
+                precision: "exact_solo".into(),
+                formula_id: "manual_reference".into(),
+                truncated_by_pool_cap: false,
+            }),
+            family_share_models: vec![
+                antigravity_panel::model::UsageCalibrationEstimate {
+                    formula_id: "manual_reference".into(),
+                    calibration_method: "manual_reference".into(),
+                    label: "手动参考周池".into(),
+                    window: "5h".into(),
+                    bucket: "gemini".into(),
+                    pool_capacity_usd_est: 2400.0,
+                    sample_count: 0,
+                    pool_used_delta_pct: 20.0,
+                    my_est_pct: 10.0,
+                    others_est_pct: 10.0,
+                    budget_pct: 50.0,
+                    level: "ok".into(),
+                    precision: "estimated".into(),
+                    truncated_by_pool_cap: true,
+                    ..Default::default()
+                },
+                antigravity_panel::model::UsageCalibrationEstimate {
+                    formula_id: "solo_window_calibrated".into(),
+                    calibration_method: "solo_window_linear".into(),
+                    label: "本账号独享反推".into(),
+                    window: "5h".into(),
+                    bucket: "gemini".into(),
+                    pool_capacity_usd_est: 2000.0,
+                    sample_count: 3,
+                    pool_used_delta_pct: 20.0,
+                    my_est_pct: 12.0,
+                    others_est_pct: 8.0,
+                    budget_pct: 50.0,
+                    level: "ok".into(),
+                    precision: "estimated".into(),
+                    truncated_by_pool_cap: false,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+    ledger
+        .accounts
+        .push(antigravity_panel::model::UsageAccountSummary {
+            id: "pro-solo".into(),
+            label: "Pro 独享号".into(),
+            tier: "pro".into(),
+            is_family_pool: false,
+            share_budget_pct: 100.0,
+            is_currently_solo: true,
+            active_solo_window_id: Some("sw-2".into()),
+            effective_manual_weekly_pool_usd: 400.0,
+            family_share_models: vec![antigravity_panel::model::UsageCalibrationEstimate {
+                formula_id: "solo_window_calibrated".into(),
+                calibration_method: "solo_window_linear".into(),
+                label: "本账号独享反推".into(),
+                window: "5h".into(),
+                bucket: "gemini".into(),
+                pool_capacity_usd_est: 420.0,
+                sample_count: 2,
+                pool_used_delta_pct: 15.0,
+                my_est_pct: 9.0,
+                others_est_pct: 6.0,
+                budget_pct: 100.0,
+                level: "ok".into(),
+                precision: "estimated".into(),
+                truncated_by_pool_cap: false,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+    let ledger_clone = ledger.clone();
+
+    let (handle, _view, _calls) =
+        open_test_panel_with_settings(cx, 1280.0, 1100.0, move |action, _| match action {
+            "GetUsageDashboard" => Ok(json!({ "ok": true, "data": dash })),
+            "GetUsageLedger" => Ok(json!({ "ok": true, "data": ledger_clone })),
+            "GetSettings" => Ok(json!({
+                "ok": true,
+                "data": {
+                    "requested": { "settings": Settings::default(), "revision": "rev-solo" },
+                    "effective": Settings::default(),
+                    "error": null,
+                    "pending_restart": false
+                }
+            })),
+            _ => Ok(json!({ "ok": true, "data": {} })),
+        });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click("nav-usage-accounts", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+
+        let fam_5h = window
+            .find("usage-family-bar-ultra-fam-5h")
+            .label()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            fam_5h.contains("20.0%/50.0%") && fam_5h.contains("独享直信"),
+            "active solo bar must display exact_solo 20.0%/50.0%, got: {fam_5h}"
+        );
+        assert!(
+            !fam_5h.contains("10.0%") && !fam_5h.contains("12.0%") && !fam_5h.contains("估算"),
+            "active solo bar must not display shared-pool estimate, got: {fam_5h}"
+        );
+        assert!(
+            window
+                .try_find("usage-calib-truncated-ultra-fam-5h")
+                .is_none()
+        );
+        assert!(
+            window
+                .try_find("btn-usage-calib-ultra-fam-manual_reference")
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find("btn-usage-calib-ultra-fam-solo_window_calibrated")
+                .is_some()
+        );
+
+        assert!(window.try_find("usage-family-bar-pro-solo").is_some());
+        assert!(
+            window
+                .try_find("btn-usage-calib-pro-solo-solo_window_calibrated")
+                .is_some()
+        );
+        let solo_5h = window
+            .find("usage-family-bar-pro-solo-5h")
+            .label()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            solo_5h.contains("15.0%/100.0%") && solo_5h.contains("独享直信"),
+            "non-family solo account must render exact_solo bar, got: {solo_5h}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn disabling_app_module_reconciles_target_preset_and_cli_notice_clears(cx: &mut TestAppContext) {
+    let mut initial = Settings::default();
+    initial.modules.app = true;
+    initial.modules.firefox = false;
+    initial.lifecycle.default_targets = vec!["app".into()];
+    let disk = Arc::new(Mutex::new(initial));
+    let disk_clone = Arc::clone(&disk);
+    let saved_calls = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let saved_clone = Arc::clone(&saved_calls);
+
+    let (handle, view, _calls) =
+        open_test_panel_with_settings(cx, DEFAULT_WINDOW_WIDTH, 1100.0, move |action, payload| {
+            let mut s = disk_clone.lock().unwrap();
+            match action {
+                "GetSettings" => {
+                    let mut sv = serde_json::to_value(&*s).unwrap();
+                    let hs = sv["hotspot"].as_object_mut().unwrap();
+                    hs.remove("passphrase");
+                    hs.insert("passphrase_configured".into(), json!(false));
+                    Ok(json!({
+                        "ok": true,
+                        "data": {
+                            "requested": { "settings": sv, "revision": "rev-preset" },
+                            "effective": sv,
+                            "error": null,
+                            "pending_restart": false
+                        }
+                    }))
+                }
+                "UpdateSettings" => {
+                    let key = payload["key"].as_str().unwrap_or("");
+                    saved_clone
+                        .lock()
+                        .unwrap()
+                        .push((key.to_string(), payload["value"].clone()));
+                    if key == "modules.app" {
+                        s.modules.app = payload["value"].as_bool().unwrap_or(true);
+                    } else if key == "lifecycle.default_targets" {
+                        s.lifecycle.default_targets = payload["value"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                    }
+                    Ok(json!({ "ok": true, "data": { "pending_restart": false } }))
+                }
+                "GetCliIntegration" => Ok(json!({
+                    "ok": true,
+                    "data": {
+                        "shim_path": "ag-cli.exe",
+                        "shim_present": true,
+                        "cli_path": "runtime/cli/agy.exe",
+                        "cli_present": true,
+                        "portable_enabled": true,
+                        "portable_home_dir": "data/antigravity-home",
+                        "force_file_token_storage": true,
+                        "app_module_enabled": s.modules.app,
+                        "proxy_running": false,
+                        "cli_auth_state": "not_signed_in",
+                        "cli_token_file_present": false,
+                        "login_command": "\"ag-cli.exe\" --ag-no-server login --no-browser",
+                        "pebrel_command": "\"ag-cli.exe\""
+                    }
+                })),
+                _ => Ok(json!({ "ok": true, "data": [] })),
+            }
+        });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click("nav-settings", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).settings_state().draft.default_targets,
+            TargetPreset::AppOnly
+        );
+        window.click("switch-module-app", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).settings_state().draft.default_targets,
+            TargetPreset::CoreOnly
+        );
+        window.click("btn-settings-save", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let recorded = saved_calls.lock().unwrap();
+    assert!(
+        recorded
+            .iter()
+            .any(|(k, v)| k == "lifecycle.default_targets" && v == &json!([])),
+        "saving after disabling modules.app must reconcile default_targets to []: {recorded:?}"
+    );
+    drop(recorded);
+
+    // Navigate to Components tab, trigger CLI copy notice, then advance clock 4s to auto-clear.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |panel, cx| {
+            panel.goto_settings_tab(SettingsTab::Components, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("btn-cli-copy-login", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("cli-copied-notice").is_some());
+    })
+    .unwrap();
+
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_secs(4));
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("cli-copied-notice").is_none(),
+            "cli-copied-notice must auto-clear after 4s"
+        );
+    })
+    .unwrap();
 }

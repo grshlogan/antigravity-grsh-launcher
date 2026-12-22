@@ -641,8 +641,9 @@ mod settings_contract_tests {
             assert_eq!(res["error"]["code"], expected_code);
         }
 
-        assert_eq!(ACTIONS.len(), 63);
+        assert_eq!(ACTIONS.len(), 64);
         assert!(!ACTIONS.contains(&"RecordUsageQuotaSnapshot"));
+        assert!(ACTIONS.contains(&"GetCliIntegration"));
         assert!(ACTIONS.contains(&"SetUsageSoloWindow"));
         assert!(ACTIONS.contains(&"RunAutoUsageQuotaProbe"));
         assert!(ACTIONS.contains(&"GetUpdateState"));
@@ -697,6 +698,16 @@ mod settings_contract_tests {
             .expect("VerifyRuntimeComponents passes allowlist natively");
         assert_eq!(verify_res["ok"], true);
         assert!(verify_res["data"]["issues"].is_array());
+
+        let cli_res = backend
+            .settings_request("GetCliIntegration", serde_json::json!({}))
+            .expect("GetCliIntegration passes allowlist natively");
+        assert_eq!(cli_res["ok"], true);
+        let cli_info: crate::model::CliIntegrationInfo =
+            serde_json::from_value(cli_res["data"].clone())
+                .expect("deserialize CliIntegrationInfo");
+        assert!(cli_info.app_module_enabled);
+        assert!(cli_info.login_command.contains("login --no-browser"));
 
         assert!(
             backend
