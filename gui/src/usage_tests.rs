@@ -13,10 +13,11 @@ use crate::{
     usage_charts::{is_ttl_warning, translate_ttl_source},
     usage_settings::{
         CAPSULE_SLOT_OPTIONS, family_share_tone, format_auto_probe_status_summary,
+        format_solo_window_range, parse_action_error, parse_manual_weekly_pool_usd,
         parse_solo_window_datetime_ms, parse_yyyy_mm_dd_utc_ms, validate_auto_match_fingerprint,
         validate_capsule_thresholds, validate_price_override_row,
-        validate_quota_probe_interval_min, validate_solo_window_form, validate_usage_account_form,
-        validate_usd_cny_rate,
+        validate_quota_probe_interval_min, validate_solo_window_form,
+        validate_solo_window_submission, validate_usage_account_form, validate_usd_cny_rate,
     },
     usage_state::{UsagePageState, sample_mock_dashboard},
 };
@@ -472,7 +473,7 @@ fn quota_probe_solo_window_and_account_form_validators_enforce_contract_bounds()
         parse_solo_window_datetime_ms("2026-12-20T17:00:00Z").expect("ISO-8601 start must parse");
     assert_eq!(start_local, start_iso);
 
-    // Solo window form validation (10m..=24h, start < end, no sensitive tokens)
+    // Solo window form validation (>=10m, no 24h cap, start < end, no sensitive tokens)
     let (s_ms, e_ms, note) =
         validate_solo_window_form("2026-12-21 01:00", "2026-12-21 06:00", " 凌晨独享 ")
             .expect("valid 5h solo window");
@@ -480,11 +481,92 @@ fn quota_probe_solo_window_and_account_form_validators_enforce_contract_bounds()
     assert_eq!(note, "凌晨独享");
     assert!(validate_solo_window_form("2026-12-21 06:00", "2026-12-21 01:00", "").is_err());
     assert!(validate_solo_window_form("2026-12-21 01:00", "2026-12-21 01:05", "").is_err());
-    assert!(validate_solo_window_form("2026-12-20 01:00", "2026-12-21 02:00", "").is_err());
+    // B06/B07 removed the 24h upper limit for solo windows.
+    let (long_s, long_e, _) =
+        validate_solo_window_form("2026-12-20 01:00", "2026-12-21 02:00", "连续独享 25h")
+            .expect("25h solo window must be accepted after removing 24h cap");
+    assert_eq!(long_e - long_s, 25 * 3_600_000);
     assert!(
         validate_solo_window_form("2026-12-21 01:00", "2026-12-21 06:00", "user@example.com")
             .is_err()
     );
+
+    // B07 solo window submission modes (fingerprint_zero / unbounded / bounded)
+    let (fp_s, fp_e, fp_note) =
+        validate_solo_window_submission("fingerprint_zero", "", true, "", "从指纹零点开始")
+            .expect("fingerprint_zero + unbounded");
+    assert_eq!(fp_s, None);
+    assert_eq!(fp_e, None);
+    assert_eq!(fp_note, "从指纹零点开始");
+    let (ex_s, ex_e, _) =
+        validate_solo_window_submission("exact", "2026-12-21 01:00", true, "", "")
+            .expect("exact + unbounded");
+    assert!(ex_s.is_some());
+    assert_eq!(ex_e, None);
+    assert!(
+        validate_solo_window_submission("exact", "2026-12-21 01:00", false, "2026-12-21 01:05", "")
+            .is_err()
+    );
+    assert!(
+        validate_solo_window_submission("exact", "2026-12-20 01:00", false, "2026-12-21 02:00", "")
+            .is_ok()
+    );
+
+    // B07 manual weekly pool USD validation
+    assert_eq!(parse_manual_weekly_pool_usd(""), Ok(None));
+    assert_eq!(parse_manual_weekly_pool_usd("   "), Ok(None));
+    assert_eq!(parse_manual_weekly_pool_usd("2400"), Ok(Some(2400.0)));
+    assert_eq!(parse_manual_weekly_pool_usd("$2400.50"), Ok(Some(2400.5)));
+    assert!(parse_manual_weekly_pool_usd("0").is_err());
+    assert!(parse_manual_weekly_pool_usd("-10").is_err());
+    assert!(parse_manual_weekly_pool_usd("1000001").is_err());
+
+    // B07 solo window range display & exact_solo precision badge
+    let open_sw = crate::model::UsageSoloWindow {
+        id: "sw-open".into(),
+        account_id: "ultra-family".into(),
+        start_ms: start_iso,
+        start_mode: "fingerprint_zero".into(),
+        end_ms: None,
+        note: String::new(),
+        created_at_ms: start_iso,
+    };
+    let open_range = format_solo_window_range(&open_sw);
+    assert!(open_range.contains("[指纹零点]"));
+    assert!(open_range.contains("持续独享中"));
+    assert_eq!(precision_badge_text("exact_solo"), "独享直信");
+
+    // B07 structured error mapping
+    let not_signed = parse_action_error(
+        &Ok(json!({
+            "ok": false,
+            "error": { "code": "QUOTA_CLI_NOT_SIGNED_IN", "message": "not signed in" }
+        })),
+        "fallback",
+    )
+    .expect("QUOTA_CLI_NOT_SIGNED_IN error");
+    assert_eq!(not_signed.0, SemanticTone::Warning);
+    assert!(not_signed.1.contains("便携 CLI 尚未完成授权"));
+    let overlap = parse_action_error(
+        &Ok(json!({
+            "ok": false,
+            "error": { "code": "USAGE_SOLO_WINDOW_OVERLAP", "message": "overlap" }
+        })),
+        "fallback",
+    )
+    .expect("USAGE_SOLO_WINDOW_OVERLAP error");
+    assert_eq!(overlap.0, SemanticTone::Warning);
+    assert!(overlap.1.contains("USAGE_SOLO_WINDOW_OVERLAP"));
+    let anchor = parse_action_error(
+        &Ok(json!({
+            "ok": false,
+            "error": { "code": "USAGE_ANCHOR_UNAVAILABLE", "message": "no anchor" }
+        })),
+        "fallback",
+    )
+    .expect("USAGE_ANCHOR_UNAVAILABLE error");
+    assert_eq!(anchor.0, SemanticTone::Warning);
+    assert!(anchor.1.contains("USAGE_ANCHOR_UNAVAILABLE"));
 
     // Auto probe status summary formatting (disabled vs ok vs error)
     let (tone_off, text_off) = format_auto_probe_status_summary(None, false, 5, start_iso);
@@ -670,6 +752,7 @@ fn headless_hotspot_gateway_unready_renders_warning_and_dispatches_reset_or_elev
         view.update(cx, |panel, cx| {
             panel.set_modules_for_test(
                 ag_settings::Modules {
+                    app: true,
                     hotspot: true,
                     firefox: true,
                     langpack: true,
@@ -2939,4 +3022,154 @@ fn accounts_auto_probe_refresh_enforces_grace_throttle_cap_and_reset() {
     // Disabled auto probe never triggers quiet refresh.
     state.quota_probe_interval_min = 0;
     assert!(!state.should_auto_refresh_accounts_ledger(due + 600_000));
+}
+
+#[gpui_kit::test]
+fn accounts_view_b07_cli_auth_solo_timeline_dual_track_and_anomalies(cx: &mut TestAppContext) {
+    let (handle, view, _, _) =
+        open_headless_usage_panel_sized(cx, 1280.0, 900.0, |action, _| match action {
+            "GetCliIntegration" => Ok(json!({
+                "ok": true,
+                "data": {
+                    "shim_path": "ag-cli.exe",
+                    "shim_present": true,
+                    "cli_path": "runtime/cli/agy.exe",
+                    "cli_present": true,
+                    "portable_enabled": true,
+                    "portable_home_dir": "data/antigravity-home",
+                    "force_file_token_storage": true,
+                    "app_module_enabled": true,
+                    "proxy_running": true,
+                    "cli_auth_state": "not_signed_in",
+                    "cli_token_file_present": false,
+                    "login_command": "\"ag-cli.exe\" --ag-no-server login --no-browser",
+                    "pebrel_command": "\"ag-cli.exe\""
+                }
+            })),
+            _ => Ok(json!({ "ok": true, "data": {} })),
+        });
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |panel, cx| {
+            let (mut dash, _) = sample_mock_dashboard();
+            if let Some(ledger) = dash.ledger.as_mut() {
+                if let Some(acct) = ledger.accounts.iter_mut().find(|a| a.id == "ultra-family") {
+                    acct.is_currently_solo = true;
+                    acct.active_solo_window_id = Some("sw-active-1".into());
+                    acct.manual_weekly_pool_usd = Some(2400.0);
+                    acct.effective_manual_weekly_pool_usd = 2400.0;
+                    acct.solo_anomalies = vec![crate::model::SoloAnomalyAlert {
+                        window_id: "sw-active-1".into(),
+                        bucket: "gemini".into(),
+                        window: "5h".into(),
+                        start_ms: 1_797_700_000_000,
+                        end_ms: 1_797_703_600_000,
+                        quota_drop_pct: 12.5,
+                        local_tokens: 0,
+                        local_cost_usd: 0.0,
+                        message: "本地零消耗但官方额度下跌".into(),
+                    }];
+                    acct.family_share_models
+                        .push(crate::model::UsageCalibrationEstimate {
+                            formula_id: "manual_reference".into(),
+                            label: "手动参考周池".into(),
+                            window: "weekly".into(),
+                            bucket: "gemini".into(),
+                            pool_capacity_usd_est: 2400.0,
+                            sample_count: 1,
+                            pool_used_delta_pct: 10.0,
+                            my_est_pct: 4.0,
+                            others_est_pct: 6.0,
+                            budget_pct: 33.3,
+                            level: "ok".into(),
+                            precision: "estimated".into(),
+                            ..Default::default()
+                        });
+                }
+                ledger.solo_windows.push(crate::model::UsageSoloWindow {
+                    id: "sw-active-1".into(),
+                    account_id: "ultra-family".into(),
+                    start_ms: 1_797_700_000_000,
+                    start_mode: "fingerprint_zero".into(),
+                    end_ms: None,
+                    note: "持续独享中测试".into(),
+                    created_at_ms: 1_797_700_000_000,
+                });
+                panel.usage.ledger = ledger.clone();
+            }
+            panel.usage.dashboard = dash;
+            panel.usage.loaded = true;
+            panel.usage.sub_view = crate::model::UsageSubView::Accounts;
+            panel.cli_integration = Some(crate::model::CliIntegrationInfo {
+                cli_auth_state: "not_signed_in".into(),
+                login_command: "\"ag-cli.exe\" --ag-no-server login --no-browser".into(),
+                pebrel_command: "\"ag-cli.exe\"".into(),
+                ..Default::default()
+            });
+            panel.state.page = Page::Usage;
+            panel.usage.loading = false;
+            panel.usage.action_busy = false;
+            cx.notify();
+        });
+        window.render_frame(cx);
+
+        // CLI auth guide, solo direct badge, quick toggle, anomaly alert, and dual-track tabs
+        assert!(window.try_find("usage-cli-auth-guide").is_some());
+        assert!(window.try_find("btn-usage-cli-copy-login").is_some());
+        assert!(
+            window
+                .try_find("usage-solo-direct-badge-ultra-family")
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find("btn-usage-solo-toggle-ultra-family")
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find("usage-solo-anomalies-ultra-family")
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find("btn-usage-calib-ultra-family-manual_reference")
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find("btn-usage-calib-ultra-family-solo_window_calibrated")
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find("btn-usage-calib-ultra-family-solo_account_calibrated")
+                .is_none()
+        );
+
+        // Solo window modal exposes start/end mode controls and per-row Edit button
+        window.click("btn-usage-solo-window-ultra-family", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("btn-usage-solo-start-exact").is_some());
+        assert!(window.try_find("btn-usage-solo-start-fp-zero").is_some());
+        assert!(window.try_find("btn-usage-solo-end-unbounded").is_some());
+        assert!(window.try_find("btn-usage-solo-end-custom").is_some());
+        assert!(
+            window
+                .try_find("btn-usage-solo-window-edit-sw-active-1")
+                .is_some()
+        );
+        window.click("btn-usage-solo-window-cancel", cx);
+        window.render_frame(cx);
+
+        // Account modal exposes manual weekly pool USD input when family pool is enabled
+        window.click("btn-usage-edit-ultra-family", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("usage-input-account-weekly-pool-usd")
+                .is_some()
+        );
+    })
+    .unwrap();
 }

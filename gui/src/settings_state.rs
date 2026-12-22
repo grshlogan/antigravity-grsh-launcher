@@ -43,6 +43,7 @@ impl SettingsTab {
         Self::ALL
             .into_iter()
             .filter(|tab| match tab {
+                Self::Langpack => modules.app,
                 Self::FirefoxProfiles => modules.firefox,
                 Self::Hotspot => modules.hotspot,
                 _ => true,
@@ -157,10 +158,11 @@ impl TargetPreset {
     }
 
     pub fn visible_for(modules: &ag_settings::Modules) -> Vec<Self> {
-        if modules.firefox {
-            Self::ALL.to_vec()
-        } else {
-            vec![Self::AppOnly, Self::CoreOnly]
+        match (modules.app, modules.firefox) {
+            (true, true) => Self::ALL.to_vec(),
+            (true, false) => vec![Self::AppOnly, Self::CoreOnly],
+            (false, true) => vec![Self::FirefoxOnly, Self::CoreOnly],
+            (false, false) => vec![Self::CoreOnly],
         }
     }
 }
@@ -299,6 +301,7 @@ pub struct SettingsDraft {
     pub path_state: String,
     pub path_logs: String,
     // 2b. modules & portable
+    pub module_app: bool,
     pub module_hotspot: bool,
     pub module_firefox: bool,
     pub module_langpack: bool,
@@ -382,6 +385,7 @@ impl SettingsDraft {
             path_state: to_project_relative(&s.paths.state, root),
             path_logs: to_project_relative(&s.paths.logs, root),
 
+            module_app: s.modules.app,
             module_hotspot: s.modules.hotspot,
             module_firefox: s.modules.firefox,
             module_langpack: s.modules.langpack,
@@ -563,6 +567,7 @@ impl SettingsDraft {
         let keep_hs_fb = keep_keys
             .iter()
             .any(|k| k == "hotspot.enable_fallback_proxy");
+        let keep_mod_app = keep_keys.iter().any(|k| k == "modules.app");
         let keep_mod_hs = keep_keys.iter().any(|k| k == "modules.hotspot");
         let keep_mod_ff = keep_keys.iter().any(|k| k == "modules.firefox");
         let keep_mod_lp = keep_keys.iter().any(|k| k == "modules.langpack");
@@ -587,6 +592,7 @@ impl SettingsDraft {
         let old_hs_mode = self.hotspot_mode.clone();
         let old_hs_band = self.hotspot_band.clone();
         let old_hs_fb = self.hotspot_enable_fallback_proxy;
+        let old_mod_app = self.module_app;
         let old_mod_hs = self.module_hotspot;
         let old_mod_ff = self.module_firefox;
         let old_mod_lp = self.module_langpack;
@@ -629,6 +635,9 @@ impl SettingsDraft {
         }
         if keep_hs_fb {
             self.hotspot_enable_fallback_proxy = old_hs_fb;
+        }
+        if keep_mod_app {
+            self.module_app = old_mod_app;
         }
         if keep_mod_hs {
             self.module_hotspot = old_mod_hs;
@@ -1942,6 +1951,7 @@ pub fn diff_draft(base: &SettingsDraft, draft: &SettingsDraft) -> Vec<PendingEdi
     }
 
     for (key, b, d) in [
+        ("modules.app", base.module_app, draft.module_app),
         ("modules.hotspot", base.module_hotspot, draft.module_hotspot),
         ("modules.firefox", base.module_firefox, draft.module_firefox),
         (
@@ -2557,6 +2567,7 @@ mod tests {
         assert!(default_tabs.contains(&SettingsTab::Components));
 
         let all_on = ag_settings::Modules {
+            app: true,
             hotspot: true,
             firefox: true,
             langpack: true,
@@ -2565,7 +2576,19 @@ mod tests {
         let all_tabs = SettingsTab::visible_for(&all_on);
         assert!(all_tabs.contains(&SettingsTab::Hotspot));
         assert!(all_tabs.contains(&SettingsTab::FirefoxProfiles));
+        assert!(all_tabs.contains(&SettingsTab::Langpack));
         assert_eq!(all_tabs.len(), SettingsTab::ALL.len());
+
+        let pure_cli = ag_settings::Modules {
+            app: false,
+            hotspot: false,
+            firefox: false,
+            langpack: true,
+            usage: true,
+        };
+        let cli_tabs = SettingsTab::visible_for(&pure_cli);
+        assert!(!cli_tabs.contains(&SettingsTab::Langpack));
+        assert!(cli_tabs.contains(&SettingsTab::Components));
 
         let base = SettingsDraft::default();
         assert_eq!(base.path_cli, "runtime/cli/agy.exe");
@@ -2697,5 +2720,23 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(TargetPreset::visible_for(&on), TargetPreset::ALL.to_vec());
+        let pure_cli = ag_settings::Modules {
+            app: false,
+            firefox: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            TargetPreset::visible_for(&pure_cli),
+            vec![TargetPreset::CoreOnly]
+        );
+        let ff_only = ag_settings::Modules {
+            app: false,
+            firefox: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            TargetPreset::visible_for(&ff_only),
+            vec![TargetPreset::FirefoxOnly, TargetPreset::CoreOnly]
+        );
     }
 }

@@ -346,6 +346,7 @@ impl PanelState {
     pub fn can_start_app(&self) -> bool {
         !self.busy
             && self.status_known
+            && self.status.app_module_enabled
             && self.proxy_profile_can_start()
             && self.status.app_components_ready
             && !self.status.app_running
@@ -961,6 +962,21 @@ impl PanelState {
         if !self.status_known {
             return (SemanticTone::Neutral, "正在读取状态…".to_string());
         }
+        if !self.status.app_module_enabled {
+            let cli = if self.status.cli_ready {
+                "命令行已就绪"
+            } else {
+                "请安装命令行组件"
+            };
+            return (
+                if self.status.cli_ready {
+                    SemanticTone::Info
+                } else {
+                    SemanticTone::Warning
+                },
+                format!("纯 CLI 模式 · {cli}"),
+            );
+        }
         if self.status.unrecorded_app {
             (
                 SemanticTone::Danger,
@@ -986,6 +1002,33 @@ impl PanelState {
                 SemanticTone::Neutral,
                 "未运行 · 启动时自动接入专属代理".to_string(),
             )
+        }
+    }
+
+    pub fn cli_mode_status_caption(&self) -> (SemanticTone, String) {
+        if !self.status_known {
+            return (SemanticTone::Neutral, "正在读取状态…".to_string());
+        }
+        match (
+            self.status.proxy_running && self.status.listeners_ready,
+            self.status.cli_ready,
+        ) {
+            (true, true) => (
+                SemanticTone::Success,
+                "纯 CLI 模式 · 代理与命令行均已就绪".to_string(),
+            ),
+            (false, true) => (
+                SemanticTone::Info,
+                "纯 CLI 模式 · 命令行已就绪，请先启动专属核心".to_string(),
+            ),
+            (true, false) => (
+                SemanticTone::Warning,
+                "纯 CLI 模式 · 核心已运行，但命令行组件缺失".to_string(),
+            ),
+            (false, false) => (
+                SemanticTone::Warning,
+                "纯 CLI 模式 · 命令行组件缺失且核心未启动".to_string(),
+            ),
         }
     }
 
@@ -1424,5 +1467,26 @@ mod tests {
         let (tone, caption) = state.hotspot_status_caption();
         assert_eq!(tone, SemanticTone::Success);
         assert!(caption.contains("运行中"));
+    }
+
+    #[test]
+    fn pure_cli_mode_disables_app_start_and_reports_readiness() {
+        let mut state = PanelState::default();
+        let mut status = online_status();
+        status.app_module_enabled = false;
+        status.cli_ready = true;
+        state.apply_event(Event::Status(Ok(status.clone())));
+
+        assert!(!state.can_start_app());
+        let (tone, caption) = state.cli_mode_status_caption();
+        assert_eq!(tone, SemanticTone::Success);
+        assert!(caption.contains("纯 CLI 模式"));
+        assert!(caption.contains("代理与命令行均已就绪"));
+
+        status.cli_ready = false;
+        state.apply_event(Event::Status(Ok(status)));
+        let (tone2, caption2) = state.cli_mode_status_caption();
+        assert_eq!(tone2, SemanticTone::Warning);
+        assert!(caption2.contains("命令行组件缺失"));
     }
 }

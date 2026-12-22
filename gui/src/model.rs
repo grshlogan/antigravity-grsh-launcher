@@ -2,7 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
 pub use ag_settings::{
-    UsageAutoProbeStatus, UsageFamilyShare, UsagePriceOverride, UsageQuotaSnapshot, UsageSoloWindow,
+    SoloAnomalyAlert, UsageAutoProbeStatus, UsageFamilyShare, UsagePriceOverride,
+    UsageQuotaSnapshot, UsageSoloWindow,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -17,6 +18,8 @@ pub struct UsageAccount {
     pub is_family_pool: bool,
     #[serde(default)]
     pub share_budget_pct: f64,
+    #[serde(default)]
+    pub manual_weekly_pool_usd: Option<f64>,
     #[serde(default)]
     pub auto_match_fingerprint: String,
 }
@@ -123,6 +126,16 @@ pub struct UsageAccountSummary {
     pub family_share_weekly_bucket: Option<String>,
     #[serde(default)]
     pub family_share_models: Vec<UsageCalibrationEstimate>,
+    #[serde(default)]
+    pub manual_weekly_pool_usd: Option<f64>,
+    #[serde(default)]
+    pub effective_manual_weekly_pool_usd: f64,
+    #[serde(default)]
+    pub is_currently_solo: bool,
+    #[serde(default)]
+    pub active_solo_window_id: Option<String>,
+    #[serde(default)]
+    pub solo_anomalies: Vec<SoloAnomalyAlert>,
 }
 
 impl UsageAccountSummary {
@@ -355,6 +368,47 @@ fn default_hotspot_state() -> String {
     "off".to_string()
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CliIntegrationInfo {
+    #[serde(default)]
+    pub shim_path: String,
+    #[serde(default)]
+    pub shim_present: bool,
+    #[serde(default)]
+    pub cli_path: String,
+    #[serde(default)]
+    pub cli_present: bool,
+    #[serde(default)]
+    pub portable_enabled: bool,
+    #[serde(default)]
+    pub portable_home_dir: Option<String>,
+    #[serde(default)]
+    pub force_file_token_storage: bool,
+    #[serde(default = "default_true")]
+    pub app_module_enabled: bool,
+    #[serde(default)]
+    pub proxy_running: bool,
+    #[serde(default)]
+    pub cli_auth_state: String,
+    #[serde(default)]
+    pub cli_token_file_present: bool,
+    #[serde(default)]
+    pub login_command: String,
+    #[serde(default)]
+    pub pebrel_command: String,
+}
+
+impl CliIntegrationInfo {
+    pub fn cli_auth_badge(&self) -> (crate::state::SemanticTone, &'static str) {
+        match self.cli_auth_state.as_str() {
+            "signed_in" => (crate::state::SemanticTone::Success, "CLI 已授权"),
+            "not_signed_in" => (crate::state::SemanticTone::Warning, "CLI 待授权"),
+            "unavailable" => (crate::state::SemanticTone::Danger, "CLI 未安装"),
+            _ => (crate::state::SemanticTone::Neutral, "授权状态未知"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct CoreStatus {
     #[serde(default)]
@@ -385,6 +439,10 @@ pub struct CoreStatus {
     pub hook_loaded: bool,
     #[serde(default)]
     pub app_components_ready: bool,
+    #[serde(default = "default_true")]
+    pub app_module_enabled: bool,
+    #[serde(default)]
+    pub cli_ready: bool,
     #[serde(default)]
     pub langpack_running: bool,
     #[serde(default)]
@@ -486,6 +544,8 @@ impl Default for CoreStatus {
             app_pid: 0,
             hook_loaded: false,
             app_components_ready: false,
+            app_module_enabled: true,
+            cli_ready: false,
             langpack_running: false,
             langpack_ready: false,
             langpack_targets: 0,
@@ -1709,7 +1769,9 @@ impl Default for UsageSessionDetail {
 // - "unattributed" / "" -> "未归属"
 
 pub fn precision_badge_text(precision: &str) -> &'static str {
-    if precision.eq_ignore_ascii_case("exact") {
+    if precision.eq_ignore_ascii_case("exact_solo") {
+        "独享直信"
+    } else if precision.eq_ignore_ascii_case("exact") {
         "精确"
     } else {
         "估算"

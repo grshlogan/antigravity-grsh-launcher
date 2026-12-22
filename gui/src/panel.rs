@@ -73,6 +73,9 @@ pub struct ControlPanelView {
     pub(crate) update_window_handle: Option<gpui_kit::AnyWindowHandle>,
     pub(crate) update_window_opening: bool,
     pub(crate) components: crate::components_view::RuntimeComponentsState,
+    pub(crate) cli_integration: Option<crate::model::CliIntegrationInfo>,
+    pub(crate) cli_integration_loading: bool,
+    pub(crate) cli_copied_notice: Option<String>,
     pub(crate) close_blocked_notice: Option<String>,
     proxy_profile_select: Entity<SelectState<SearchableVec<SharedString>>>,
     search_input: Entity<InputState>,
@@ -81,6 +84,7 @@ pub struct ControlPanelView {
     _poller: Option<Task<()>>,
     pub(crate) _usage_ttl_timer: Option<Task<()>>,
     pub(crate) _accounts_probe_timer: Option<Task<()>>,
+    pub(crate) accounts_probe_timer_gen: u64,
     pub(crate) _update_check_timer: Option<Task<()>>,
     pub(crate) update_check_timer_gen: u64,
 }
@@ -240,6 +244,9 @@ impl ControlPanelView {
             update_window_handle: None,
             update_window_opening: false,
             components: crate::components_view::RuntimeComponentsState::default(),
+            cli_integration: None,
+            cli_integration_loading: false,
+            cli_copied_notice: None,
             close_blocked_notice: None,
             proxy_profile_select,
             search_input,
@@ -248,6 +255,7 @@ impl ControlPanelView {
             _poller: poller,
             _usage_ttl_timer: None,
             _accounts_probe_timer: None,
+            accounts_probe_timer_gen: 0,
             _update_check_timer: None,
             update_check_timer_gen: 0,
         }
@@ -375,36 +383,112 @@ impl ControlPanelView {
                         "data": { "key": "usage.quota_probe_interval_min", "value": payload.get("value") },
                     }))
                 }
+                "GetCliIntegration" => Ok(serde_json::json!({
+                    "ok": true,
+                    "data": {
+                        "shim_path": "ag-cli.exe",
+                        "shim_present": true,
+                        "cli_path": "runtime/cli/agy.exe",
+                        "cli_present": true,
+                        "portable_enabled": true,
+                        "portable_home_dir": "data/antigravity-home",
+                        "force_file_token_storage": true,
+                        "app_module_enabled": true,
+                        "proxy_running": true,
+                        "cli_auth_state": "signed_in",
+                        "cli_token_file_present": true,
+                        "login_command": "\"ag-cli.exe\" --ag-no-server login --no-browser",
+                        "pebrel_command": "\"ag-cli.exe\""
+                    }
+                })),
                 "SetUsageSoloWindow" => {
                     let mut ledger = dashboard.ledger.unwrap_or_default();
                     let op = payload.get("op").and_then(|v| v.as_str()).unwrap_or("");
-                    if op == "add" {
-                        let start_ms = payload
-                            .get("start_ms")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-                        let end_ms = payload.get("end_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let account_id = payload
-                            .get("account_id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("ultra-family")
-                            .to_string();
-                        let note = payload
-                            .get("note")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        ledger.solo_windows.push(crate::model::UsageSoloWindow {
-                            id: format!("sw-preview-{}", ledger.solo_windows.len() + 1),
-                            account_id,
-                            start_ms,
-                            end_ms,
-                            note,
-                            created_at_ms: 1_797_730_800_000,
-                        });
-                    } else if op == "remove" {
-                        let wid = payload.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                        ledger.solo_windows.retain(|w| w.id != wid);
+                    match op {
+                        "add" => {
+                            let start_ms = payload
+                                .get("start_ms")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(1_797_730_800_000);
+                            let start_mode = payload
+                                .get("start_mode")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("exact")
+                                .to_string();
+                            let unbounded = payload
+                                .get("unbounded")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            let end_ms = if unbounded {
+                                None
+                            } else {
+                                payload.get("end_ms").and_then(|v| v.as_u64())
+                            };
+                            let account_id = payload
+                                .get("account_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("ultra-family")
+                                .to_string();
+                            let note = payload
+                                .get("note")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            ledger.solo_windows.push(crate::model::UsageSoloWindow {
+                                id: format!("sw-preview-{}", ledger.solo_windows.len() + 1),
+                                account_id,
+                                start_ms,
+                                start_mode,
+                                end_ms,
+                                note,
+                                created_at_ms: 1_797_730_800_000,
+                            });
+                        }
+                        "update" => {
+                            let wid = payload.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                            if let Some(win) = ledger.solo_windows.iter_mut().find(|w| w.id == wid)
+                            {
+                                if let Some(sm) = payload.get("start_ms").and_then(|v| v.as_u64()) {
+                                    win.start_ms = sm;
+                                }
+                                if let Some(mode) =
+                                    payload.get("start_mode").and_then(|v| v.as_str())
+                                {
+                                    win.start_mode = mode.to_string();
+                                }
+                                if payload.get("unbounded").and_then(|v| v.as_bool()) == Some(true)
+                                {
+                                    win.end_ms = None;
+                                } else if let Some(em) =
+                                    payload.get("end_ms").and_then(|v| v.as_u64())
+                                {
+                                    win.end_ms = Some(em);
+                                }
+                                if let Some(note) = payload.get("note").and_then(|v| v.as_str()) {
+                                    win.note = note.to_string();
+                                }
+                            }
+                        }
+                        "close_active" => {
+                            let acct = payload
+                                .get("account_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let end_ms = payload
+                                .get("end_ms")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(1_797_798_000_000);
+                            for win in &mut ledger.solo_windows {
+                                if win.account_id == acct && win.end_ms.is_none() {
+                                    win.end_ms = Some(end_ms.max(win.start_ms + 60_000));
+                                }
+                            }
+                        }
+                        "remove" => {
+                            let wid = payload.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                            ledger.solo_windows.retain(|w| w.id != wid);
+                        }
+                        _ => {}
                     }
                     Ok(serde_json::json!({
                         "ok": true,
@@ -693,9 +777,14 @@ impl ControlPanelView {
     }
 
     pub fn overview_subtitle_for_modules(modules: &ag_settings::Modules) -> String {
-        let mut items = vec!["Antigravity"];
-        if modules.langpack {
-            items.push("简体中文");
+        let mut items = Vec::new();
+        if modules.app {
+            items.push("Antigravity");
+            if modules.langpack {
+                items.push("简体中文");
+            }
+        } else {
+            items.push("纯命令行模式");
         }
         if modules.firefox {
             items.push("Firefox");
@@ -704,6 +793,48 @@ impl ControlPanelView {
             items.push("受控热点");
         }
         format!("{}与专属代理", items.join("、"))
+    }
+
+    pub fn reload_cli_integration(&mut self, cx: &mut Context<Self>) {
+        if self.cli_integration_loading {
+            return;
+        }
+        self.cli_integration_loading = true;
+        let dispatcher = self.settings_dispatcher.clone();
+        cx.spawn(async move |this, cx| {
+            let reply = cx
+                .background_executor()
+                .spawn(async move { dispatcher("GetCliIntegration", serde_json::json!({})) })
+                .await;
+            if let Some(entity) = this.upgrade() {
+                entity.update(cx, |panel, cx| {
+                    panel.cli_integration_loading = false;
+                    if let Ok(val) = reply
+                        && val["ok"].as_bool() == Some(true)
+                        && let Ok(info) =
+                            serde_json::from_value::<crate::model::CliIntegrationInfo>(
+                                val["data"].clone(),
+                            )
+                    {
+                        panel.cli_integration = Some(info);
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn copy_cli_snippet(&mut self, text: String, label: &'static str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.cli_copied_notice = Some(format!("已复制{label}到剪贴板。"));
+        self.state.push_activity(
+            "复制 CLI 命令",
+            SemanticTone::Info,
+            format!("已复制{label}。"),
+        );
+        cx.notify();
     }
 
     pub fn active_modules(&self) -> ag_settings::Modules {
@@ -2353,74 +2484,148 @@ impl ControlPanelView {
                     ),
             )
             .child(div().w_full().h(px(1.)).bg(palette.hairline))
-            .child(
-                self.render_service_row(
-                    "service-row-app",
-                    LucideIcon::AppWindow,
-                    "Antigravity",
-                    app_tone,
-                    app_caption,
-                    None,
-                    palette,
-                    h_flex()
-                        .gap(px(8.))
-                        .flex_shrink_0()
-                        .child(
-                            Self::build_button(
-                                "btn-start-app",
-                                "启动 App",
-                                PanelBtnStyle::Primary,
-                                self.state.can_start_app(),
-                                palette,
-                                cx,
-                                cx.listener(|this, _, _, cx| {
-                                    this.dispatch_action(Action::StartApp, cx)
-                                }),
+            .when(modules.app, |this| {
+                this.child(
+                    self.render_service_row(
+                        "service-row-app",
+                        LucideIcon::AppWindow,
+                        "Antigravity",
+                        app_tone,
+                        app_caption.clone(),
+                        None,
+                        palette,
+                        h_flex()
+                            .gap(px(8.))
+                            .flex_shrink_0()
+                            .child(
+                                Self::build_button(
+                                    "btn-start-app",
+                                    "启动 App",
+                                    PanelBtnStyle::Primary,
+                                    self.state.can_start_app(),
+                                    palette,
+                                    cx,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.dispatch_action(Action::StartApp, cx)
+                                    }),
+                                )
+                                .accessibility_id("overview.app.start"),
                             )
-                            .accessibility_id("overview.app.start"),
-                        )
-                        .child(
-                            Self::build_button(
-                                "btn-stop-app",
-                                "关闭 App",
-                                PanelBtnStyle::Secondary,
-                                self.state.can_stop_app(),
-                                palette,
-                                cx,
-                                cx.listener(|this, _, _, cx| {
-                                    this.dispatch_action(Action::StopApp, cx)
-                                }),
-                            )
-                            .accessibility_id("overview.app.stop"),
-                        ),
-                ),
-            )
-            .child(div().w_full().h(px(1.)).bg(palette.hairline))
-            .child(
-                self.render_service_row(
-                    "service-row-langpack",
-                    LucideIcon::Languages,
-                    "界面汉化",
-                    lang_tone,
-                    lang_caption,
-                    None,
-                    palette,
-                    h_flex().gap(px(8.)).flex_shrink_0().child(
-                        Self::build_button(
-                            "btn-restart-langpack",
-                            "重连汉化",
-                            PanelBtnStyle::Secondary,
-                            modules.langpack && self.state.can_restart_langpack(),
-                            palette,
-                            cx,
-                            cx.listener(|this, _, _, cx| {
-                                this.dispatch_action(Action::RestartLangpack, cx)
-                            }),
-                        )
-                        .accessibility_id("overview.langpack.restart"),
+                            .child(
+                                Self::build_button(
+                                    "btn-stop-app",
+                                    "关闭 App",
+                                    PanelBtnStyle::Secondary,
+                                    self.state.can_stop_app(),
+                                    palette,
+                                    cx,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.dispatch_action(Action::StopApp, cx)
+                                    }),
+                                )
+                                .accessibility_id("overview.app.stop"),
+                            ),
                     ),
-                ),
-            )
+                )
+                .child(div().w_full().h(px(1.)).bg(palette.hairline))
+                .child(
+                    self.render_service_row(
+                        "service-row-langpack",
+                        LucideIcon::Languages,
+                        "界面汉化",
+                        lang_tone,
+                        lang_caption.clone(),
+                        None,
+                        palette,
+                        h_flex().gap(px(8.)).flex_shrink_0().child(
+                            Self::build_button(
+                                "btn-restart-langpack",
+                                "重连汉化",
+                                PanelBtnStyle::Secondary,
+                                modules.langpack && self.state.can_restart_langpack(),
+                                palette,
+                                cx,
+                                cx.listener(|this, _, _, cx| {
+                                    this.dispatch_action(Action::RestartLangpack, cx)
+                                }),
+                            )
+                            .accessibility_id("overview.langpack.restart"),
+                        ),
+                    ),
+                )
+            })
+            .when(!modules.app, |this| {
+                let (cli_tone, cli_caption) = self.state.cli_mode_status_caption();
+                let auth_badge = self
+                    .cli_integration
+                    .as_ref()
+                    .map(crate::model::CliIntegrationInfo::cli_auth_badge)
+                    .map(|(t, l)| ("overview-cli-auth-badge", t, l));
+                let pebrel_copy = self
+                    .cli_integration
+                    .as_ref()
+                    .map(|c| c.pebrel_command.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "\"ag-cli.exe\"".to_string());
+                let login_copy = self
+                    .cli_integration
+                    .as_ref()
+                    .map(|c| c.login_command.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        "\"ag-cli.exe\" --ag-no-server login --no-browser".to_string()
+                    });
+                this.child(
+                    self.render_service_row(
+                        "service-row-cli-mode",
+                        LucideIcon::Terminal,
+                        "纯 CLI 模式",
+                        cli_tone,
+                        cli_caption,
+                        auth_badge,
+                        palette,
+                        h_flex()
+                            .gap(px(8.))
+                            .flex_shrink_0()
+                            .child(
+                                Self::build_button(
+                                    "btn-overview-cli-copy-pebrel",
+                                    "复制 Pebrel 入口",
+                                    PanelBtnStyle::Secondary,
+                                    true,
+                                    palette,
+                                    cx,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.copy_cli_snippet(
+                                            pebrel_copy.clone(),
+                                            "Pebrel 入口命令",
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .accessibility_id("overview.cli.copy_pebrel"),
+                            )
+                            .child(
+                                Self::build_button(
+                                    "btn-overview-cli-copy-login",
+                                    "复制登录命令",
+                                    PanelBtnStyle::Primary,
+                                    true,
+                                    palette,
+                                    cx,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.copy_cli_snippet(
+                                            login_copy.clone(),
+                                            "CLI 登录命令",
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .accessibility_id("overview.cli.copy_login"),
+                            ),
+                    ),
+                )
+            })
             .when(modules.firefox, |this| {
                 this.child(div().w_full().h(px(1.)).bg(palette.hairline))
                     .child(
@@ -3968,6 +4173,7 @@ mod tests {
             "Antigravity、简体中文与专属代理"
         );
         let all_on = ag_settings::Modules {
+            app: true,
             hotspot: true,
             firefox: true,
             langpack: true,
@@ -3978,6 +4184,7 @@ mod tests {
             "Antigravity、简体中文、Firefox、受控热点与专属代理"
         );
         let minimal = ag_settings::Modules {
+            app: true,
             hotspot: false,
             firefox: false,
             langpack: false,
@@ -3986,6 +4193,17 @@ mod tests {
         assert_eq!(
             ControlPanelView::overview_subtitle_for_modules(&minimal),
             "Antigravity与专属代理"
+        );
+        let pure_cli = ag_settings::Modules {
+            app: false,
+            hotspot: false,
+            firefox: false,
+            langpack: true,
+            usage: true,
+        };
+        assert_eq!(
+            ControlPanelView::overview_subtitle_for_modules(&pure_cli),
+            "纯命令行模式与专属代理"
         );
     }
 }

@@ -192,6 +192,7 @@ fn theme_switcher_toggles_between_dark_and_light(cx: &mut TestAppContext) {
 
 fn all_modules_enabled() -> ag_settings::Modules {
     ag_settings::Modules {
+        app: true,
         hotspot: true,
         firefox: true,
         langpack: true,
@@ -3304,11 +3305,8 @@ fn modules_gating_hides_hotspot_and_firefox_by_default_and_surfaces_after_save(
 ) {
     let disk = Arc::new(Mutex::new(Settings::default()));
     let disk_clone = Arc::clone(&disk);
-    let (handle, _view, _calls) = open_test_panel_with_settings(
-        cx,
-        DEFAULT_WINDOW_WIDTH,
-        DEFAULT_WINDOW_HEIGHT,
-        move |action, payload| {
+    let (handle, _view, _calls) =
+        open_test_panel_with_settings(cx, DEFAULT_WINDOW_WIDTH, 1100.0, move |action, payload| {
             let mut s = disk_clone.lock().unwrap();
             match action {
                 "GetSettings" => {
@@ -3347,8 +3345,7 @@ fn modules_gating_hides_hotspot_and_firefox_by_default_and_surfaces_after_save(
                 })),
                 _ => Ok(json!({ "ok": true, "data": [] })),
             }
-        },
-    );
+        });
 
     // Default: both optional modules are OFF -> hidden on Overview and in Settings tabs.
     cx.update_window(handle, |_, window, cx| {
@@ -3915,4 +3912,120 @@ fn settings_local_parse_redacts_proxy_credentials_and_blocks_placeholder_overwri
             .any(|(action, _)| action == "UpdateSettings"),
         "neither LOCAL_PARSE case may dispatch UpdateSettings"
     );
+}
+
+#[gpui_kit::test]
+fn pure_cli_mode_hides_app_and_shows_cli_integration_card(cx: &mut TestAppContext) {
+    let pure_cli_modules = ag_settings::Modules {
+        app: false,
+        hotspot: false,
+        firefox: false,
+        langpack: true,
+        usage: true,
+    };
+    let settings = Settings {
+        modules: pure_cli_modules.clone(),
+        ..Default::default()
+    };
+    let (handle, view, _calls) =
+        open_test_panel_with_settings(cx, 1280.0, 1100.0, move |action, _payload| match action {
+            "GetSettings" => Ok(json!({
+                "ok": true,
+                "message": "ok",
+                "data": {
+                    "requested": { "settings": settings, "revision": "abcdef0123456789" },
+                    "effective": settings,
+                    "error": null,
+                    "pending_restart": false
+                }
+            })),
+            "GetIntegrity" => Ok(json!({ "ok": true, "data": [] })),
+            "ListProfiles" => Ok(json!({ "ok": true, "data": [] })),
+            "ListProxyProfiles" => Ok(json!({ "ok": true, "data": [] })),
+            "GetRuntimeComponents" => Ok(json!({
+                "ok": true,
+                "data": {
+                    "components": [],
+                    "ready_for_launch": true,
+                    "missing_required": []
+                }
+            })),
+            "GetCliIntegration" => Ok(json!({
+                "ok": true,
+                "data": {
+                    "shim_path": "ag-cli.exe",
+                    "shim_present": true,
+                    "cli_path": "runtime/cli/agy.exe",
+                    "cli_present": true,
+                    "portable_enabled": true,
+                    "portable_home_dir": "data/antigravity-home",
+                    "force_file_token_storage": true,
+                    "app_module_enabled": false,
+                    "proxy_running": true,
+                    "cli_auth_state": "not_signed_in",
+                    "cli_token_file_present": false,
+                    "login_command": "\"ag-cli.exe\" --ag-no-server login --no-browser",
+                    "pebrel_command": "\"ag-cli.exe\""
+                }
+            })),
+            _ => Ok(json!({ "ok": true, "data": {} })),
+        });
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |panel, cx| {
+            panel.set_modules_for_test(pure_cli_modules.clone(), cx);
+            panel.apply_event(
+                Event::Status(Ok(CoreStatus {
+                    app_module_enabled: false,
+                    cli_ready: true,
+                    proxy_running: true,
+                    listeners_ready: true,
+                    ..CoreStatus::default()
+                })),
+                window,
+                cx,
+            );
+            panel.reload_cli_integration(cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("service-row-app").is_none());
+        assert!(window.try_find("service-row-langpack").is_none());
+        assert!(window.try_find("service-row-cli-mode").is_some());
+        assert!(window.try_find("btn-overview-cli-copy-pebrel").is_some());
+        assert!(window.try_find("btn-overview-cli-copy-login").is_some());
+
+        view.update(cx, |panel, cx| {
+            panel.goto_settings_tab(SettingsTab::General, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("settings-tab-langpack").is_none());
+        assert!(window.try_find("switch-module-app").is_some());
+
+        view.update(cx, |panel, cx| {
+            panel.goto_settings_tab(SettingsTab::Components, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("card-cli-integration").is_some());
+        assert!(window.try_find("cli-pure-mode-pill").is_some());
+        assert!(window.try_find("cli-auth-status-badge").is_some());
+        assert!(window.try_find("btn-cli-copy-pebrel").is_some());
+        assert!(window.try_find("btn-cli-copy-login").is_some());
+    })
+    .unwrap();
 }

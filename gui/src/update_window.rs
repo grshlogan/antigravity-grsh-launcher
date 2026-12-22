@@ -175,7 +175,11 @@ pub fn validate_trusted_release_url(raw: Option<&str>) -> Result<String, String>
             .chars()
             .any(|c| c.is_control() || c.is_whitespace())
         || candidate.contains('@')
+        || candidate.contains('\\')
         || !candidate.starts_with(TRUSTED_UPDATE_URL_PREFIX)
+        || candidate
+            .strip_prefix("https://")
+            .is_none_or(crate::elevation::has_dot_dot_path_segment)
     {
         return Err("发布页面链接不在受信任的官方仓库前缀内，已拒绝打开。".to_string());
     }
@@ -188,12 +192,16 @@ pub fn validate_official_component_url(raw: &str) -> Result<String, String> {
         || trimmed.len() > 1024
         || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
         || trimmed.contains('@')
+        || trimmed.contains('\\')
     {
         return Err("官方链接格式无效或包含不允许的字符。".to_string());
     }
     let Some(rest) = trimmed.strip_prefix("https://") else {
         return Err("仅允许打开 HTTPS 官方链接。".to_string());
     };
+    if crate::elevation::has_dot_dot_path_segment(rest) {
+        return Err("官方链接包含非法路径跳转段，已拒绝打开。".to_string());
+    }
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     let host = match authority.rsplit_once(':') {
@@ -834,9 +842,10 @@ impl ControlPanelView {
     }
 
     pub fn start_background_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Seed settings, components, and cached update state without blocking the window frame.
+        // Seed settings, components, CLI integration, and cached update state without blocking the window frame.
         self.reload_settings_all(Vec::new(), window, cx);
         self.reload_runtime_components(cx);
+        self.reload_cli_integration(cx);
 
         let dispatcher = self.settings_dispatcher.clone();
         let current = env!("CARGO_PKG_VERSION").to_string();
@@ -1104,6 +1113,27 @@ mod tests {
         assert!(validate_official_component_url("https://ghfast.top/mirror.zip").is_err());
         assert!(validate_official_component_url("http://github.com/a/b").is_err());
         assert!(validate_official_component_url("https://user@github.com/a/b").is_err());
+        assert!(
+            validate_trusted_release_url(Some(
+                r"https://github.com/grshlogan/antigravity-grsh-launcher\..\other"
+            ))
+            .is_err()
+        );
+        assert!(
+            validate_trusted_release_url(Some(
+                "https://github.com/grshlogan/antigravity-grsh-launcher/releases/../settings"
+            ))
+            .is_err()
+        );
+        assert!(
+            validate_trusted_release_url(Some(
+                "https://github.com/grshlogan/antigravity-grsh-launcher/releases/%2e%2e/settings"
+            ))
+            .is_err()
+        );
+        assert!(validate_official_component_url(r"https://github.com/a\b").is_err());
+        assert!(validate_official_component_url("https://github.com/a/../b").is_err());
+        assert!(validate_official_component_url("https://nodejs.org/dist/%2e%2e/secret").is_err());
     }
 
     #[test]

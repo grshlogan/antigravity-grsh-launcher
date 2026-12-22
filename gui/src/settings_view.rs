@@ -402,6 +402,7 @@ impl ControlPanelView {
                     .settings
                     .apply_proxy_profiles_reply(proxy_profiles_res);
                 let _ = panel.components.apply_components_reply(components_res);
+                panel.reload_cli_integration(cx);
                 panel.sync_update_check_timer(cx);
                 if panel.state.can_close_window() && !panel.settings.is_busy() {
                     panel.close_blocked_notice = None;
@@ -647,6 +648,7 @@ impl ControlPanelView {
                     .settings
                     .apply_proxy_profiles_reply(proxy_profiles_res);
                 let _ = panel.components.apply_components_reply(components_res);
+                panel.reload_cli_integration(cx);
                 panel.sync_update_check_timer(cx);
                 if !settings_reply_ok && any_pending_restart {
                     panel.settings.pending_restart = true;
@@ -2755,7 +2757,9 @@ impl ControlPanelView {
             SettingsTab::PathsAndPorts => col.child(self.render_tab_paths_and_ports(palette, cx)),
             SettingsTab::Components => col.child(self.render_tab_components(palette, cx)),
             SettingsTab::Monitor => col.child(self.render_tab_monitor(palette, cx)),
-            SettingsTab::Langpack => col.child(self.render_tab_langpack(palette, cx)),
+            SettingsTab::Langpack if modules.app => {
+                col.child(self.render_tab_langpack(palette, cx))
+            }
             SettingsTab::Integrity => col.child(self.render_tab_integrity(palette, cx)),
             SettingsTab::FirefoxProfiles if modules.firefox => {
                 col.child(self.render_tab_firefox(palette, cx))
@@ -3374,6 +3378,19 @@ impl ControlPanelView {
             palette,
         )
         .child(make_switch_row(
+            "switch-module-app",
+            "桌面端应用模块",
+            "开启后显示 Antigravity 桌面端启停与汉化入口；关闭后进入纯 CLI 模式（仅需专属核心与命令行组件）。",
+            self.settings.draft.module_app,
+            palette,
+            Box::new(cx.listener(|this, checked: &bool, _, cx| {
+                if !this.settings.is_busy() && !this.settings.is_read_blocked() {
+                    this.settings.draft.module_app = *checked;
+                    cx.notify();
+                }
+            })),
+        ))
+        .child(make_switch_row(
             "switch-module-hotspot",
             "受控移动热点模块",
             "开启后显示热点启停入口与热点设置页（仅在点击启停时请求按需提权）。",
@@ -3581,7 +3598,7 @@ impl ControlPanelView {
                             },
                             None,
                             PanelBtnStyle::Primary,
-                            !self.update.checking,
+                            !self.update.checking && !locked,
                             palette,
                             cx.listener(|this, _, _, cx| this.check_app_update(true, cx)),
                         )),

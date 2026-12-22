@@ -230,21 +230,53 @@ pub fn relaunch_elevated(_root: &Path) -> Result<(), String> {
     Err("仅原生 Windows 环境支持按需管理员提权。".to_string())
 }
 
-pub fn open_external_https_url(url: &str) -> Result<(), String> {
+pub fn has_dot_dot_path_segment(after_scheme: &str) -> bool {
+    let Some(path_start) = after_scheme.find('/') else {
+        return false;
+    };
+    let rest = &after_scheme[path_start..];
+    let path_end = rest.find(['?', '#']).unwrap_or(rest.len());
+    rest[..path_end].split('/').any(|seg| {
+        seg == ".."
+            || seg.eq_ignore_ascii_case("%2e%2e")
+            || seg.eq_ignore_ascii_case("%2e.")
+            || seg.eq_ignore_ascii_case(".%2e")
+    })
+}
+
+pub fn validate_external_https_url(url: &str) -> Result<String, String> {
     let trimmed = url.trim();
-    if !trimmed.starts_with("https://")
-        || trimmed.len() > 1024
+    if trimmed.len() > 1024
         || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
         || trimmed.contains('@')
+        || trimmed.contains('\\')
     {
         return Err("仅允许打开无凭据的合法 HTTPS 链接。".to_string());
     }
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return Err("仅允许打开无凭据的合法 HTTPS 链接。".to_string());
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host = match authority.rsplit_once(':') {
+        Some((h, _port)) if !authority.starts_with('[') || authority.contains("]:") => h,
+        _ => authority,
+    };
+    if host.is_empty() || has_dot_dot_path_segment(rest) {
+        return Err("仅允许打开无凭据的合法 HTTPS 链接。".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn open_external_https_url(url: &str) -> Result<(), String> {
+    let trimmed = validate_external_https_url(url)?;
     #[cfg(windows)]
     {
-        win32_uac::open_https_url(trimmed)
+        win32_uac::open_https_url(&trimmed)
     }
     #[cfg(not(windows))]
     {
+        let _ = trimmed;
         Err("仅原生 Windows 环境支持打开外部链接。".to_string())
     }
 }
@@ -328,6 +360,17 @@ mod tests {
         assert!(open_external_https_url("http://example.com").is_err());
         assert!(open_external_https_url("https://user:pass@github.com/a/b").is_err());
         assert!(open_external_https_url("https://github.com/a b").is_err());
+        assert!(validate_external_https_url("https://").is_err());
+        assert!(validate_external_https_url("https:///path").is_err());
+        assert!(validate_external_https_url("https://:443/path").is_err());
+        assert!(validate_external_https_url(r"https://github.com\evil").is_err());
+        assert!(validate_external_https_url("https://github.com/a/../b").is_err());
+        assert!(validate_external_https_url("https://github.com/a/%2e%2e/b").is_err());
+        assert_eq!(
+            validate_external_https_url("https://github.com/grshlogan/antigravity-grsh-launcher")
+                .unwrap(),
+            "https://github.com/grshlogan/antigravity-grsh-launcher"
+        );
     }
 
     #[test]

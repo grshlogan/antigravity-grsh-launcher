@@ -58,6 +58,7 @@ pub struct UsageInputs {
     pub account_id: Entity<InputState>,
     pub account_label: Entity<InputState>,
     pub account_share_pct: Entity<InputState>,
+    pub account_weekly_pool_usd: Entity<InputState>,
     pub account_tier: String, // "pro" | "ultra" | "custom"
     pub account_family_pool: bool,
     pub account_auto_match_fp: String,
@@ -113,6 +114,9 @@ impl UsageInputs {
                 InputState::new(window, cx).placeholder("0.0–100.0（三人家庭组推荐 33.3）");
             state.set_value("100.0", window, cx);
             state
+        });
+        let account_weekly_pool_usd = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("留空使用默认参考值（Ultra $2400 / Pro $400）")
         });
         let usd_cny_rate = cx.new(|cx| {
             let mut state = InputState::new(window, cx).placeholder("7.20 (0 < 汇率 <= 50)");
@@ -174,6 +178,7 @@ impl UsageInputs {
             &account_id,
             &account_label,
             &account_share_pct,
+            &account_weekly_pool_usd,
             &usd_cny_rate,
             &compact_warn_pct,
             &ttl_warn_sec,
@@ -226,6 +231,7 @@ impl UsageInputs {
                 account_id,
                 account_label,
                 account_share_pct,
+                account_weekly_pool_usd,
                 account_tier: "pro".to_string(),
                 account_family_pool: false,
                 account_auto_match_fp: String::new(),
@@ -415,7 +421,6 @@ fn parse_iso_8601_utc_ms(text: &str) -> Option<i64> {
 
 const UTC8_OFFSET_MS: i64 = 8 * 3_600_000;
 const SOLO_WINDOW_MIN_DURATION_MS: u64 = 10 * 60_000;
-const SOLO_WINDOW_MAX_DURATION_MS: u64 = 24 * 3_600_000;
 
 fn current_epoch_ms() -> u64 {
     std::time::SystemTime::now()
@@ -552,6 +557,17 @@ fn note_looks_sensitive(note: &str) -> bool {
         || lower.contains("cookie:")
 }
 
+pub fn validate_solo_window_note(note_raw: &str) -> Result<String, String> {
+    let note = note_raw.trim().to_string();
+    if note.chars().count() > 120
+        || note.chars().any(char::is_control)
+        || note_looks_sensitive(&note)
+    {
+        return Err("备注须不超过 120 字符，且不得包含控制字符、邮箱或凭据片段。".into());
+    }
+    Ok(note)
+}
+
 pub fn validate_solo_window_form(
     start_raw: &str,
     end_raw: &str,
@@ -563,17 +579,75 @@ pub fn validate_solo_window_form(
         return Err("独享时段开始时间必须早于结束时间。".into());
     }
     let duration_ms = end_ms - start_ms;
-    if !(SOLO_WINDOW_MIN_DURATION_MS..=SOLO_WINDOW_MAX_DURATION_MS).contains(&duration_ms) {
-        return Err("独享时段长度须在 10 分钟至 24 小时之间。".into());
+    if duration_ms < SOLO_WINDOW_MIN_DURATION_MS {
+        return Err("独享时段长度须至少 10 分钟。".into());
     }
-    let note = note_raw.trim().to_string();
-    if note.chars().count() > 120
-        || note.chars().any(char::is_control)
-        || note_looks_sensitive(&note)
-    {
-        return Err("备注须不超过 120 字符，且不得包含控制字符、邮箱或凭据片段。".into());
-    }
+    let note = validate_solo_window_note(note_raw)?;
     Ok((start_ms, end_ms, note))
+}
+
+pub fn validate_solo_window_submission(
+    start_mode: &str,
+    start_raw: &str,
+    unbounded: bool,
+    end_raw: &str,
+    note_raw: &str,
+) -> Result<(Option<u64>, Option<u64>, String), String> {
+    let start_ms = if start_mode == "fingerprint_zero" {
+        None
+    } else {
+        Some(parse_solo_window_datetime_ms(start_raw)?)
+    };
+    let end_ms = if unbounded {
+        None
+    } else {
+        Some(parse_solo_window_datetime_ms(end_raw)?)
+    };
+    if let (Some(s), Some(e)) = (start_ms, end_ms) {
+        if s >= e {
+            return Err("独享时段开始时间必须早于结束时间。".into());
+        }
+        if e - s < SOLO_WINDOW_MIN_DURATION_MS {
+            return Err("独享时段长度须至少 10 分钟。".into());
+        }
+    }
+    let note = validate_solo_window_note(note_raw)?;
+    Ok((start_ms, end_ms, note))
+}
+
+pub fn parse_manual_weekly_pool_usd(raw: &str) -> Result<Option<f64>, String> {
+    let trimmed = raw.trim().trim_start_matches('$').trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let val: f64 = trimmed
+        .parse()
+        .map_err(|_| "周额度等价 API 参考值须为大于 0 的数字（USD）。".to_string())?;
+    if !val.is_finite() || val <= 0.0 || val > 1_000_000.0 {
+        return Err("周额度等价 API 参考值须在 0 < x ≤ 1,000,000 USD 之间。".into());
+    }
+    Ok(Some((val * 100.0).round() / 100.0))
+}
+
+pub fn default_weekly_pool_usd_for_tier(tier: &str) -> f64 {
+    match tier.trim().to_ascii_lowercase().as_str() {
+        "ultra" => 2400.0,
+        "pro" => 400.0,
+        _ => 200.0,
+    }
+}
+
+pub fn format_solo_window_range(sw: &crate::model::UsageSoloWindow) -> String {
+    let end = match sw.end_ms {
+        Some(em) => format_utc8_datetime_compact(em),
+        None => "持续独享中".to_string(),
+    };
+    let prefix = if sw.start_mode == "fingerprint_zero" {
+        "[指纹零点] "
+    } else {
+        ""
+    };
+    format!("{prefix}{} – {end}", format_utc8_datetime_full(sw.start_ms))
 }
 
 pub fn compute_solo_window_preset(preset: &str, now_ms: u64) -> (String, String, &'static str) {
@@ -777,6 +851,7 @@ pub fn validate_usage_account_form(
         tier,
         is_family_pool,
         share_budget_pct,
+        manual_weekly_pool_usd: None,
         auto_match_fingerprint: String::new(),
     })
 }
@@ -901,7 +976,7 @@ fn tier_badge_text(tier: &str) -> &'static str {
     }
 }
 
-fn parse_action_error(
+pub(crate) fn parse_action_error(
     res: &Result<Value, String>,
     fallback: &str,
 ) -> Option<(SemanticTone, String)> {
@@ -956,9 +1031,21 @@ fn parse_action_error(
                             "[{code}] {msg} 当前登录指纹与目标账号绑定指纹不一致，已拦截防串号写入。"
                         ),
                     ),
+                    "QUOTA_CLI_NOT_SIGNED_IN" => (
+                        SemanticTone::Warning,
+                        "便携 CLI 尚未完成授权（桌面端与命令行凭据相互独立）。请在上方引导条复制授权命令，并在受控代理环境下完成一次登录。".to_string(),
+                    ),
                     "QUOTA_CLI_MISSING" | "QUOTA_CLI_FAILED" | "QUOTA_CLI_PARSE" => (
                         SemanticTone::Warning,
-                        format!("[{code}] {msg} 请确认 cli/agy.exe 可用且回环代理畅通后重试。"),
+                        format!("[{code}] {msg} 请确认 runtime/cli/agy.exe 可用且回环代理畅通后重试。"),
+                    ),
+                    "USAGE_SOLO_WINDOW_OVERLAP" => (
+                        SemanticTone::Warning,
+                        format!("[{code}] {msg} 请调整开始/结束时间，或先结束当前进行中的独享时段。"),
+                    ),
+                    "USAGE_ANCHOR_UNAVAILABLE" => (
+                        SemanticTone::Warning,
+                        format!("[{code}] {msg} 请切换为「自定义时间」手动指定起始时刻。"),
                     ),
                     "ACCOUNT_FINGERPRINT_UNAVAILABLE" => (
                         SemanticTone::Warning,
@@ -1160,11 +1247,15 @@ fn render_labeled_input(
     id: impl Into<ElementId>,
     a11y_id: impl Into<SharedString>,
     label_text: &'static str,
-    hint_text: Option<&'static str>,
+    hint_text: Option<&str>,
     state: &Entity<InputState>,
     disabled: bool,
     palette: PanelPalette,
-) -> impl IntoElement {
+) -> AnyElement {
+    let id = id.into();
+    let a11y_id = a11y_id.into();
+    let hint_owned = hint_text.map(str::to_string);
+    let state = state.clone();
     v_flex()
         .w_full()
         .gap(px(4.))
@@ -1176,7 +1267,7 @@ fn render_labeled_input(
                 .child(label_text),
         )
         .child(
-            Input::new(state)
+            Input::new(&state)
                 .id(id)
                 .accessibility_id(a11y_id)
                 .aria_label(label_text)
@@ -1184,7 +1275,7 @@ fn render_labeled_input(
                 .bg(palette.input_bg)
                 .border_color(palette.border_strong),
         )
-        .when_some(hint_text, |this, hint| {
+        .when_some(hint_owned, |this, hint| {
             this.child(
                 div()
                     .text_size(px(11.))
@@ -1193,6 +1284,7 @@ fn render_labeled_input(
                     .child(hint),
             )
         })
+        .into_any_element()
 }
 
 fn quota_pool_label(bucket: &str) -> &'static str {
@@ -1539,7 +1631,7 @@ fn render_family_share_window_row(
                                 .whitespace_nowrap()
                                 .child(detail_line),
                         )
-                        .child(render_precision_tag("estimated", palette)),
+                        .child(render_precision_tag(share.precision.as_str(), palette)),
                 ),
         )
         .child(
@@ -1687,6 +1779,9 @@ impl ControlPanelView {
         self.usage_inputs
             .account_share_pct
             .update(cx, |s, cx| s.set_value("100.0", window, cx));
+        self.usage_inputs
+            .account_weekly_pool_usd
+            .update(cx, |s, cx| s.set_value("", window, cx));
         self.usage_inputs.account_tier = "pro".into();
         self.usage_inputs.account_family_pool = false;
         self.usage_inputs.account_auto_match_fp.clear();
@@ -1722,6 +1817,9 @@ impl ControlPanelView {
         self.usage_inputs
             .account_share_pct
             .update(cx, |s, cx| s.set_value("100.0", window, cx));
+        self.usage_inputs
+            .account_weekly_pool_usd
+            .update(cx, |s, cx| s.set_value("", window, cx));
         self.usage_inputs.account_tier = "pro".into();
         self.usage_inputs.account_family_pool = false;
         self.usage_inputs.account_auto_match_fp = sanitized_fp;
@@ -1762,6 +1860,19 @@ impl ControlPanelView {
         self.usage_inputs
             .account_share_pct
             .update(cx, |s, cx| s.set_value(share_str, window, cx));
+        let pool_usd_str = account
+            .manual_weekly_pool_usd
+            .map(|v| {
+                if (v - v.round()).abs() < 0.005 {
+                    format!("{:.0}", v)
+                } else {
+                    format!("{:.2}", v)
+                }
+            })
+            .unwrap_or_default();
+        self.usage_inputs
+            .account_weekly_pool_usd
+            .update(cx, |s, cx| s.set_value(pool_usd_str, window, cx));
         self.usage_inputs.account_tier = match account.tier.as_str() {
             "ultra" => "ultra".into(),
             "custom" => "custom".into(),
@@ -1832,6 +1943,52 @@ impl ControlPanelView {
         self.usage.solo_window_modal = Some(UsageSoloWindowModal {
             account_id: account.id,
             account_label: account.label,
+            editing_window_id: None,
+            start_mode: "exact".into(),
+            unbounded: false,
+            submitting: false,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn load_solo_window_for_edit(
+        &mut self,
+        sw: crate::model::UsageSoloWindow,
+        account_label: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let start_s = format_utc8_datetime_full(sw.start_ms);
+        let end_s = sw
+            .end_ms
+            .map(format_utc8_datetime_full)
+            .unwrap_or_else(|| format_utc8_datetime_full(current_epoch_ms()));
+        let unbounded = sw.end_ms.is_none();
+        let start_mode = if sw.start_mode == "fingerprint_zero" {
+            "fingerprint_zero".to_string()
+        } else {
+            "exact".to_string()
+        };
+        self.usage_inputs
+            .solo_window_start
+            .update(cx, |s, cx| s.set_value(start_s, window, cx));
+        self.usage_inputs
+            .solo_window_end
+            .update(cx, |s, cx| s.set_value(end_s, window, cx));
+        self.usage_inputs
+            .solo_window_note
+            .update(cx, |s, cx| s.set_value(sw.note, window, cx));
+        self.usage.account_modal = None;
+        self.usage.bind_conflict_modal = None;
+        self.usage.batch_assign_modal = None;
+        self.usage.claim_fp_modal = None;
+        self.usage.solo_window_modal = Some(UsageSoloWindowModal {
+            account_id: sw.account_id,
+            account_label,
+            editing_window_id: Some(sw.id),
+            start_mode,
+            unbounded,
             submitting: false,
             error: None,
         });
@@ -2182,6 +2339,7 @@ impl ControlPanelView {
                     tier: existing.tier.clone(),
                     is_family_pool: existing.is_family_pool,
                     share_budget_pct: existing.share_budget_pct,
+                    manual_weekly_pool_usd: existing.manual_weekly_pool_usd,
                     auto_match_fingerprint: validated_fp,
                 };
                 let label = if existing.label.trim().is_empty() {
@@ -2403,6 +2561,23 @@ impl ControlPanelView {
                     return;
                 }
             };
+        let weekly_pool_raw = self
+            .usage_inputs
+            .account_weekly_pool_usd
+            .read(cx)
+            .value()
+            .to_string();
+        let manual_weekly_pool_usd = match parse_manual_weekly_pool_usd(&weekly_pool_raw) {
+            Ok(v) => v,
+            Err(err) => {
+                if let Some(m) = self.usage.account_modal.as_mut() {
+                    m.error = Some(err);
+                }
+                cx.notify();
+                return;
+            }
+        };
+        validated.manual_weekly_pool_usd = manual_weekly_pool_usd;
         validated.auto_match_fingerprint = validated_fp;
 
         if let Some(m) = self.usage.account_modal.as_mut() {
@@ -2481,17 +2656,22 @@ impl ControlPanelView {
             .read(cx)
             .value()
             .to_string();
-        let (start_ms, end_ms, note) =
-            match validate_solo_window_form(&start_raw, &end_raw, &note_raw) {
-                Ok(tuple) => tuple,
-                Err(err) => {
-                    if let Some(m) = self.usage.solo_window_modal.as_mut() {
-                        m.error = Some(err);
-                    }
-                    cx.notify();
-                    return;
+        let (start_ms, end_ms, note) = match validate_solo_window_submission(
+            &modal.start_mode,
+            &start_raw,
+            modal.unbounded,
+            &end_raw,
+            &note_raw,
+        ) {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                if let Some(m) = self.usage.solo_window_modal.as_mut() {
+                    m.error = Some(err);
                 }
-            };
+                cx.notify();
+                return;
+            }
+        };
 
         if let Some(m) = self.usage.solo_window_modal.as_mut() {
             m.submitting = true;
@@ -2501,20 +2681,51 @@ impl ControlPanelView {
         cx.notify();
 
         let dispatcher = self.settings_dispatcher.clone();
-        // Contract v1.6 §3 (`deny_unknown_fields`): `add` MUST NOT include `id`.
-        let payload = json!({
-            "op": "add",
-            "account_id": modal.account_id,
-            "start_ms": start_ms,
-            "end_ms": end_ms,
-            "note": note,
-        });
-        let summary_label = format!(
-            "已登记「{}」独享时段（{} – {}）。",
-            modal.account_label,
-            format_utc8_datetime_compact(start_ms),
-            format_utc8_datetime_compact(end_ms)
-        );
+        let is_edit = modal.editing_window_id.is_some();
+        let mut obj = serde_json::Map::new();
+        if let Some(edit_id) = modal.editing_window_id.clone() {
+            obj.insert("op".into(), json!("update"));
+            obj.insert("id".into(), json!(edit_id));
+        } else {
+            obj.insert("op".into(), json!("add"));
+            obj.insert("account_id".into(), json!(modal.account_id));
+        }
+        obj.insert("start_mode".into(), json!(modal.start_mode));
+        if modal.start_mode != "fingerprint_zero"
+            && let Some(sm) = start_ms
+        {
+            obj.insert("start_ms".into(), json!(sm));
+        }
+        obj.insert("unbounded".into(), json!(modal.unbounded));
+        if !modal.unbounded
+            && let Some(em) = end_ms
+        {
+            obj.insert("end_ms".into(), json!(em));
+        }
+        obj.insert("note".into(), json!(note));
+        let payload = Value::Object(obj);
+
+        let range_desc = match (start_ms, end_ms) {
+            (Some(sm), Some(em)) => format!(
+                "{} – {}",
+                format_utc8_datetime_compact(sm),
+                format_utc8_datetime_compact(em)
+            ),
+            (Some(sm), None) => format!("{} – 持续独享中", format_utc8_datetime_compact(sm)),
+            (None, Some(em)) => format!("指纹零点 – {}", format_utc8_datetime_compact(em)),
+            (None, None) => "指纹零点 – 持续独享中".to_string(),
+        };
+        let summary_label = if is_edit {
+            format!(
+                "已更新「{}」独享时段（{range_desc}）。",
+                modal.account_label
+            )
+        } else {
+            format!(
+                "已登记「{}」独享时段（{range_desc}）。",
+                modal.account_label
+            )
+        };
 
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -2542,6 +2753,7 @@ impl ControlPanelView {
                         }
                         if let Some(m) = panel.usage.solo_window_modal.as_mut() {
                             m.submitting = false;
+                            m.editing_window_id = None;
                             m.error = None;
                         }
                         panel.state.push_activity(
@@ -2553,6 +2765,116 @@ impl ControlPanelView {
                         panel.clear_close_notice_if_idle();
                         panel.reload_usage_dashboard(false, cx);
                     }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn start_ongoing_solo_window_action(
+        &mut self,
+        account_id: String,
+        account_label: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.usage.is_busy() || self.state.startup_error {
+            return;
+        }
+        self.usage.action_busy = true;
+        cx.notify();
+        let dispatcher = self.settings_dispatcher.clone();
+        let now_ms = current_epoch_ms();
+        let payload = json!({
+            "op": "add",
+            "account_id": account_id,
+            "start_mode": "exact",
+            "start_ms": now_ms,
+            "unbounded": true,
+            "note": "快捷开启持续独享",
+        });
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { dispatcher("SetUsageSoloWindow", payload) })
+                .await;
+            if let Some(this) = this.upgrade() {
+                this.update(cx, |panel, cx| {
+                    panel.usage.action_busy = false;
+                    if let Some((tone, err_msg)) =
+                        parse_action_error(&res, "开启持续独享模式失败。")
+                    {
+                        panel.set_usage_banner(tone, err_msg, cx);
+                    } else {
+                        if let Ok(val) = &res
+                            && let Some(ledger) = parse_returned_ledger(val)
+                        {
+                            panel.usage.dashboard.ledger = Some(ledger.clone());
+                            panel.usage.ledger = ledger;
+                        }
+                        let msg = format!("已为「{account_label}」开启持续独享（独享直信模式）。");
+                        panel.state.push_activity(
+                            "开启持续独享",
+                            SemanticTone::Success,
+                            msg.clone(),
+                        );
+                        panel.set_usage_banner(SemanticTone::Success, msg, cx);
+                        panel.reload_usage_dashboard(false, cx);
+                    }
+                    panel.clear_close_notice_if_idle();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn close_active_solo_window_action(
+        &mut self,
+        account_id: String,
+        account_label: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.usage.is_busy() || self.state.startup_error {
+            return;
+        }
+        self.usage.action_busy = true;
+        cx.notify();
+        let dispatcher = self.settings_dispatcher.clone();
+        let now_ms = current_epoch_ms();
+        let payload = json!({
+            "op": "close_active",
+            "account_id": account_id,
+            "end_ms": now_ms,
+        });
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { dispatcher("SetUsageSoloWindow", payload) })
+                .await;
+            if let Some(this) = this.upgrade() {
+                this.update(cx, |panel, cx| {
+                    panel.usage.action_busy = false;
+                    if let Some((tone, err_msg)) =
+                        parse_action_error(&res, "结束独享并切回拼车失败。")
+                    {
+                        panel.set_usage_banner(tone, err_msg, cx);
+                    } else {
+                        if let Ok(val) = &res
+                            && let Some(ledger) = parse_returned_ledger(val)
+                        {
+                            panel.usage.dashboard.ledger = Some(ledger.clone());
+                            panel.usage.ledger = ledger;
+                        }
+                        let msg =
+                            format!("已结束「{account_label}」当前独享时段并切回拼车估算模式。");
+                        panel.state.push_activity(
+                            "结束独享时段",
+                            SemanticTone::Success,
+                            msg.clone(),
+                        );
+                        panel.set_usage_banner(SemanticTone::Success, msg, cx);
+                        panel.reload_usage_dashboard(false, cx);
+                    }
+                    panel.clear_close_notice_if_idle();
                 });
             }
         })
@@ -2752,13 +3074,24 @@ impl ControlPanelView {
                     if let Some((tone, err_msg)) =
                         parse_action_error(&res, "受控代理 CLI 额度探测未完成。")
                     {
+                        let is_auth_err = matches!(
+                            &res,
+                            Ok(val) if val.pointer("/error/code").and_then(Value::as_str)
+                                == Some("QUOTA_CLI_NOT_SIGNED_IN")
+                        );
+                        panel.usage.last_cli_auth_required = is_auth_err;
+                        if is_auth_err {
+                            panel.reload_cli_integration(cx);
+                        }
                         panel.set_usage_banner(tone, err_msg, cx);
                     } else {
+                        panel.usage.last_cli_auth_required = false;
                         if let Ok(val) = &res
                             && let Some(ledger) = parse_returned_ledger(val)
                         {
                             panel.usage.ledger = ledger;
                         }
+                        panel.reload_cli_integration(cx);
                         let msg = format!(
                             "已完成「{account_label} ({account_id})」受控代理 CLI 额度探测并更新快照。"
                         );
@@ -3414,23 +3747,36 @@ impl ControlPanelView {
             let has_formula = |fid: &str| -> bool {
                 fid == "builtin_default" || !models_for_formula(fid).is_empty()
             };
-            let default_formula = if has_formula("solo_window_calibrated") {
-                "solo_window_calibrated"
-            } else if has_formula("solo_account_calibrated") {
-                "solo_account_calibrated"
-            } else if has_formula("solo_5h_derived_weekly") {
-                "solo_5h_derived_weekly"
+            let track_a_id = if has_formula("manual_reference") {
+                "manual_reference"
             } else {
                 "builtin_default"
             };
-            let mut formula_tabs: Vec<(&'static str, &'static str)> = vec![
-                ("solo_window_calibrated", "独用窗口"),
-                ("solo_account_calibrated", "独享标定"),
-                ("builtin_default", "内置默认"),
-            ];
+            let default_formula = if has_formula("solo_window_calibrated") {
+                "solo_window_calibrated"
+            } else if has_formula("solo_5h_derived_weekly") {
+                "solo_5h_derived_weekly"
+            } else {
+                track_a_id
+            };
+            let mut formula_tabs: Vec<(&'static str, &'static str)> = vec![(
+                track_a_id,
+                if track_a_id == "manual_reference" {
+                    "参考周池（手动）"
+                } else {
+                    "参考周池（默认）"
+                },
+            )];
+            formula_tabs.push(("solo_window_calibrated", "本账号独享反推"));
             if has_formula("solo_5h_derived_weekly") {
-                formula_tabs.push(("solo_5h_derived_weekly", "5h推演周池"));
+                formula_tabs.push(("solo_5h_derived_weekly", "本账号 5h 推演周池"));
             }
+            let ref_pool_usd = account.effective_manual_weekly_pool_usd;
+            let ref_pool_tag = if account.manual_weekly_pool_usd.is_some() {
+                format!("手动周池参考 ${ref_pool_usd:.0}")
+            } else {
+                format!("默认周池参考 ${ref_pool_usd:.0}")
+            };
             let selected_formula = self
                 .usage
                 .selected_calibration_formula
@@ -3495,17 +3841,15 @@ impl ControlPanelView {
                             }))
                         })),
                 )
-                .when(
-                    !has_formula("solo_account_calibrated")
-                        || !has_formula("solo_window_calibrated"),
-                    |row| {
-                        row.child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(palette.text_muted)
-                                .child("补充独享时段或同档独享号快照（ΔPool ≥ 2%）自动完成线性标定"),
-                        )
-                    },
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(palette.text_muted)
+                        .child(if !has_formula("solo_window_calibrated") {
+                            format!("{ref_pool_tag} · 登记本账号独享时段后自动生成反推周池")
+                        } else {
+                            format!("{ref_pool_tag} · 已启用本账号独享反推轨")
+                        }),
                 );
 
             let mut active_models = models_for_formula(&effective_formula);
@@ -3686,6 +4030,68 @@ impl ControlPanelView {
         let id_for_activate = acct_id.clone();
         let id_for_bind = acct_id.clone();
         let label_for_bind = acct_label.clone();
+        let id_for_solo_toggle = acct_id.clone();
+        let label_for_solo_toggle = acct_label.clone();
+        let is_currently_solo = account.is_currently_solo;
+        let has_solo_anomalies = !account.solo_anomalies.is_empty();
+        let solo_anomalies_banner = has_solo_anomalies.then(|| {
+            let alerts = &account.solo_anomalies;
+            v_flex()
+                .id(SharedString::from(format!("usage-solo-anomalies-{acct_id}")))
+                .accessibility_id(SharedString::from(format!(
+                    "usage.account.{acct_id}.solo_anomalies"
+                )))
+                .role(Role::Alert)
+                .aria_label(format!("检测到 {} 条独享期异常扣额", alerts.len()))
+                .test_support()
+                .w_full()
+                .px(px(10.))
+                .py(px(7.))
+                .gap(px(4.))
+                .rounded(px(6.))
+                .bg(palette.warning_bg)
+                .border_1()
+                .border_color(palette.warning_border)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            Icon::new(LucideIcon::TriangleAlert)
+                                .size(px(13.))
+                                .text_color(palette.warning_fg)
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.warning_fg)
+                                .child(format!(
+                                    "检测到 {} 次独享期间异常扣额（疑有他人并发使用，已自动从反推标定中剔除）",
+                                    alerts.len()
+                                )),
+                        ),
+                )
+                .children(alerts.iter().take(3).map(|a| {
+                    div()
+                        .font_family(mono.clone())
+                        .text_size(px(10.5))
+                        .text_color(palette.danger_fg)
+                        .child(format!(
+                            "{} – {} · {}/{} 官方扣 {:.1}% · 本地 ${:.2} · {}",
+                            format_utc8_datetime_compact(a.start_ms),
+                            format_utc8_datetime_compact(a.end_ms),
+                            a.bucket,
+                            a.window,
+                            a.quota_drop_pct,
+                            a.local_cost_usd,
+                            a.message
+                        ))
+                }))
+        });
+
         let account_for_solo = account.clone();
         let id_for_probe = acct_id.clone();
         let label_for_probe = acct_label.clone();
@@ -3848,6 +4254,16 @@ impl ControlPanelView {
                                     palette,
                                 ))
                             })
+                            .when(is_currently_solo, |this| {
+                                this.child(Self::render_status_badge(
+                                    SharedString::from(format!(
+                                        "usage-solo-direct-badge-{acct_id}"
+                                    )),
+                                    SemanticTone::Success,
+                                    "独享直信模式",
+                                    palette,
+                                ))
+                            })
                             .child(fp_badge)
                             .when(fp_matched_current, |this| {
                                 this.child(
@@ -3934,6 +4350,44 @@ impl ControlPanelView {
                                     );
                                 }),
                             ))
+                            .when(account.is_family_pool || is_currently_solo, |this| {
+                                let label = if is_currently_solo {
+                                    "结束独享切回拼车"
+                                } else {
+                                    "开启持续独享"
+                                };
+                                let aid = id_for_solo_toggle.clone();
+                                let alabel = label_for_solo_toggle.clone();
+                                this.child(usage_btn(
+                                    SharedString::from(format!("btn-usage-solo-toggle-{acct_id}")),
+                                    SharedString::from(format!(
+                                        "usage.account.{acct_id}.solo_toggle"
+                                    )),
+                                    label,
+                                    if is_currently_solo {
+                                        PanelBtnStyle::Secondary
+                                    } else {
+                                        PanelBtnStyle::Ghost
+                                    },
+                                    !busy,
+                                    palette,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if is_currently_solo {
+                                            this.close_active_solo_window_action(
+                                                aid.clone(),
+                                                alabel.clone(),
+                                                cx,
+                                            );
+                                        } else {
+                                            this.start_ongoing_solo_window_action(
+                                                aid.clone(),
+                                                alabel.clone(),
+                                                cx,
+                                            );
+                                        }
+                                    }),
+                                ))
+                            })
                             .child(usage_btn(
                                 SharedString::from(format!("btn-usage-solo-window-{acct_id}")),
                                 SharedString::from(format!("usage.account.{acct_id}.solo_window")),
@@ -4042,6 +4496,7 @@ impl ControlPanelView {
                             )),
                     ),
             )
+            .when_some(solo_anomalies_banner, |this, strip| this.child(strip))
             .when_some(auto_probe_strip, |this, strip| this.child(strip))
             .when_some(family_block, |this, block| this.child(block))
     }
@@ -4068,6 +4523,120 @@ impl ControlPanelView {
         let active_slots = self.usage.overlay_slots.clone();
         let pricing_overrides = self.usage.ledger.pricing_overrides.clone();
         let last_export_path = self.usage.last_export_path.clone();
+
+        let show_cli_auth_guide = self.usage.last_cli_auth_required
+            || self
+                .cli_integration
+                .as_ref()
+                .is_some_and(|c| c.cli_auth_state == "not_signed_in");
+        let cli_auth_guide = show_cli_auth_guide.then(|| {
+            let login_cmd = self
+                .cli_integration
+                .as_ref()
+                .map(|c| c.login_command.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "\"ag-cli.exe\" --ag-no-server login --no-browser".to_string());
+            let pebrel_cmd = self
+                .cli_integration
+                .as_ref()
+                .map(|c| c.pebrel_command.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "\"ag-cli.exe\"".to_string());
+            let login_copy = login_cmd.clone();
+            let pebrel_copy = pebrel_cmd.clone();
+            v_flex()
+                .id("usage-cli-auth-guide")
+                .accessibility_id("usage.accounts.cli_auth_guide")
+                .role(Role::Alert)
+                .aria_label("便携 CLI 尚未完成授权引导")
+                .test_support()
+                .w_full()
+                .px(px(12.))
+                .py(px(10.))
+                .gap(px(6.))
+                .rounded(px(6.))
+                .bg(palette.warning_bg)
+                .border_1()
+                .border_color(palette.warning_border)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .flex_wrap()
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    Icon::new(LucideIcon::TriangleAlert)
+                                        .size(px(14.))
+                                        .text_color(palette.warning_fg)
+                                        .flex_shrink_0(),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette.warning_fg)
+                                        .child("便携 CLI 尚未授权（桌面端与命令行凭据相互独立，首次需在受控代理下授权一次）"),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(6.))
+                                .flex_shrink_0()
+                                .child(usage_btn(
+                                    "btn-usage-cli-copy-login",
+                                    "usage.accounts.cli_auth.copy_login",
+                                    "复制登录命令",
+                                    PanelBtnStyle::Primary,
+                                    true,
+                                    palette,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.copy_cli_snippet(
+                                            login_copy.clone(),
+                                            "CLI 登录命令",
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                                .child(usage_btn(
+                                    "btn-usage-cli-copy-pebrel",
+                                    "usage.accounts.cli_auth.copy_pebrel",
+                                    "复制 Pebrel 入口",
+                                    PanelBtnStyle::Secondary,
+                                    true,
+                                    palette,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.copy_cli_snippet(
+                                            pebrel_copy.clone(),
+                                            "Pebrel 入口命令",
+                                            cx,
+                                        );
+                                    }),
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(mono.clone())
+                        .text_size(px(11.))
+                        .text_color(palette.text_primary)
+                        .child(format!("授权命令：{login_cmd}")),
+                )
+                .when_some(self.cli_copied_notice.as_ref(), |this, notice| {
+                    this.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(palette.success_fg)
+                            .child(notice.clone()),
+                    )
+                })
+        });
 
         let unclaimed_banner = (!unclaimed_fps.is_empty()).then(|| {
             let count = unclaimed_fps.len();
@@ -4356,6 +4925,7 @@ impl ControlPanelView {
             .w_full()
             .gap(px(8.))
             .child(summary_rail)
+            .when_some(cli_auth_guide, |this, guide| this.child(guide))
             .when_some(unclaimed_banner, |this, banner| this.child(banner))
             .child(if accounts.is_empty() {
                 v_flex()
@@ -5191,11 +5761,7 @@ impl ControlPanelView {
                     .children(solo_windows.iter().enumerate().map(|(idx, sw)| {
                         let wid = sw.id.clone();
                         let acct_name = fmt_account_display(&sw.account_id, &accounts);
-                        let range_str = format!(
-                            "{} – {}",
-                            format_utc8_datetime_full(sw.start_ms),
-                            format_utc8_datetime_compact(sw.end_ms)
-                        );
+                        let range_str = format_solo_window_range(sw);
                         let note_str = if sw.note.trim().is_empty() {
                             "—".to_string()
                         } else {
@@ -5461,12 +6027,24 @@ impl ControlPanelView {
                 .value()
                 .to_string();
             let mono = cx.theme().mono_font_family.clone();
-            let validation = validate_solo_window_form(&start_raw, &end_raw, &note_raw);
-            let live_err = if !start_raw.trim().is_empty() || !end_raw.trim().is_empty() {
+            let validation = validate_solo_window_submission(
+                &modal.start_mode,
+                &start_raw,
+                modal.unbounded,
+                &end_raw,
+                &note_raw,
+            );
+            let live_err = if (modal.start_mode != "fingerprint_zero"
+                && !start_raw.trim().is_empty())
+                || (!modal.unbounded && !end_raw.trim().is_empty())
+            {
                 validation.as_ref().err().cloned()
             } else {
                 None
             };
+            let is_editing = modal.editing_window_id.is_some();
+            let is_fp_zero = modal.start_mode == "fingerprint_zero";
+            let is_unbounded = modal.unbounded;
             let shown_error = modal.error.clone().or(live_err);
             let can_submit = !modal.submitting && validation.is_ok();
             let existing_windows: Vec<_> = self
@@ -5515,7 +6093,11 @@ impl ControlPanelView {
                                 .text_size(px(15.))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(palette.text_primary)
-                                .child("标记独享时段（线性反推标定）"),
+                                .child(if is_editing {
+                                    "编辑独享时段（线性反推与直信）"
+                                } else {
+                                    "标记独享时段（线性反推与直信）"
+                                }),
                         )
                         .child(Self::render_status_badge(
                             "usage-modal-solo-window-account-badge",
@@ -5537,7 +6119,7 @@ impl ControlPanelView {
                             div()
                                 .text_size(px(11.5))
                                 .text_color(palette.text_secondary)
-                                .child("登记确认只有本机在用的时间段（10 分钟–24 小时），后端仅采纳官方 CLI 快照执行过原点加权线性回归，自动识别并降权异常混用样本。"),
+                                .child("登记确认只有本机在用的时间段（支持指纹零点起点、持续独享不限时或任意长周期），后端仅采纳官方 CLI 快照执行反推标定并自动拦截异常扣额。"),
                         )
                         .when_some(shown_error, |this, err_text| {
                             this.child(
@@ -5604,6 +6186,8 @@ impl ControlPanelView {
                                             if let Some(m) =
                                                 this.usage.solo_window_modal.as_mut()
                                             {
+                                                m.start_mode = "exact".into();
+                                                m.unbounded = false;
                                                 m.error = None;
                                             }
                                             cx.notify();
@@ -5614,23 +6198,139 @@ impl ControlPanelView {
                         .child(
                             h_flex()
                                 .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .flex_wrap()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(palette.text_secondary)
+                                                .child("起点模式"),
+                                        )
+                                        .child(usage_btn(
+                                            "btn-usage-solo-start-exact",
+                                            "usage.modal.solo_window.start_mode.exact",
+                                            "自定义时间",
+                                            if !is_fp_zero {
+                                                PanelBtnStyle::Primary
+                                            } else {
+                                                PanelBtnStyle::Secondary
+                                            },
+                                            !modal.submitting,
+                                            palette,
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(m) = this.usage.solo_window_modal.as_mut() {
+                                                    m.start_mode = "exact".into();
+                                                    m.error = None;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(usage_btn(
+                                            "btn-usage-solo-start-fp-zero",
+                                            "usage.modal.solo_window.start_mode.fingerprint_zero",
+                                            "指纹零点时刻",
+                                            if is_fp_zero {
+                                                PanelBtnStyle::Primary
+                                            } else {
+                                                PanelBtnStyle::Secondary
+                                            },
+                                            !modal.submitting,
+                                            palette,
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(m) = this.usage.solo_window_modal.as_mut() {
+                                                    m.start_mode = "fingerprint_zero".into();
+                                                    m.error = None;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )),
+                                )
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(palette.text_secondary)
+                                                .child("终点模式"),
+                                        )
+                                        .child(usage_btn(
+                                            "btn-usage-solo-end-unbounded",
+                                            "usage.modal.solo_window.end_mode.unbounded",
+                                            "持续独享（无限）",
+                                            if is_unbounded {
+                                                PanelBtnStyle::Primary
+                                            } else {
+                                                PanelBtnStyle::Secondary
+                                            },
+                                            !modal.submitting,
+                                            palette,
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(m) = this.usage.solo_window_modal.as_mut() {
+                                                    m.unbounded = true;
+                                                    m.error = None;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(usage_btn(
+                                            "btn-usage-solo-end-custom",
+                                            "usage.modal.solo_window.end_mode.custom",
+                                            "自定义结束时间",
+                                            if !is_unbounded {
+                                                PanelBtnStyle::Primary
+                                            } else {
+                                                PanelBtnStyle::Secondary
+                                            },
+                                            !modal.submitting,
+                                            palette,
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(m) = this.usage.solo_window_modal.as_mut() {
+                                                    m.unbounded = false;
+                                                    m.error = None;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
                                 .gap(px(10.))
                                 .child(div().flex_1().child(render_labeled_input(
                                     "usage-input-solo-start",
                                     "usage.modal.solo_window.start",
-                                    "开始时间（UTC+8 或 ISO-8601）",
+                                    if is_fp_zero {
+                                        "开始时间（自动采用当前指纹零点时刻）"
+                                    } else {
+                                        "开始时间（UTC+8 或 ISO-8601）"
+                                    },
                                     None,
                                     &self.usage_inputs.solo_window_start,
-                                    modal.submitting,
+                                    modal.submitting || is_fp_zero,
                                     palette,
                                 )))
                                 .child(div().flex_1().child(render_labeled_input(
                                     "usage-input-solo-end",
                                     "usage.modal.solo_window.end",
-                                    "结束时间（UTC+8 或 ISO-8601）",
+                                    if is_unbounded {
+                                        "结束时间（持续独享中，暂不封口）"
+                                    } else {
+                                        "结束时间（UTC+8 或 ISO-8601）"
+                                    },
                                     None,
                                     &self.usage_inputs.solo_window_end,
-                                    modal.submitting,
+                                    modal.submitting || is_unbounded,
                                     palette,
                                 ))),
                         )
@@ -5672,11 +6372,10 @@ impl ControlPanelView {
                                         .gap(px(4.))
                                         .children(existing_windows.into_iter().map(|sw| {
                                             let wid = sw.id.clone();
-                                            let range_s = format!(
-                                                "{} – {}",
-                                                format_utc8_datetime_full(sw.start_ms),
-                                                format_utc8_datetime_compact(sw.end_ms)
-                                            );
+                                            let wid_edit = sw.id.clone();
+                                            let sw_for_edit = sw.clone();
+                                            let acct_label_edit = modal.account_label.clone();
+                                            let range_s = format_solo_window_range(&sw);
                                             h_flex()
                                                 .id(SharedString::from(format!(
                                                     "usage-modal-solo-row-{wid}"
@@ -5714,24 +6413,49 @@ impl ControlPanelView {
                                                                 .child(sw.note),
                                                         ),
                                                 )
-                                                .child(usage_btn(
-                                                    SharedString::from(format!(
-                                                        "btn-usage-solo-window-del-{wid}"
-                                                    )),
-                                                    SharedString::from(format!(
-                                                        "usage.modal.solo_window.remove.{wid}"
-                                                    )),
-                                                    "删除",
-                                                    PanelBtnStyle::Ghost,
-                                                    !modal.submitting,
-                                                    palette,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        this.remove_solo_window_action(
-                                                            wid.clone(),
-                                                            cx,
-                                                        );
-                                                    }),
-                                                ))
+                                                .child(
+                                                    h_flex()
+                                                        .gap(px(4.))
+                                                        .flex_shrink_0()
+                                                        .child(usage_btn(
+                                                            SharedString::from(format!(
+                                                                "btn-usage-solo-window-edit-{wid_edit}"
+                                                            )),
+                                                            SharedString::from(format!(
+                                                                "usage.modal.solo_window.edit.{wid_edit}"
+                                                            )),
+                                                            "编辑",
+                                                            PanelBtnStyle::Ghost,
+                                                            !modal.submitting,
+                                                            palette,
+                                                            cx.listener(move |this, _, window, cx| {
+                                                                this.load_solo_window_for_edit(
+                                                                    sw_for_edit.clone(),
+                                                                    acct_label_edit.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            }),
+                                                        ))
+                                                        .child(usage_btn(
+                                                            SharedString::from(format!(
+                                                                "btn-usage-solo-window-del-{wid}"
+                                                            )),
+                                                            SharedString::from(format!(
+                                                                "usage.modal.solo_window.remove.{wid}"
+                                                            )),
+                                                            "删除",
+                                                            PanelBtnStyle::Ghost,
+                                                            !modal.submitting,
+                                                            palette,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                this.remove_solo_window_action(
+                                                                    wid.clone(),
+                                                                    cx,
+                                                                );
+                                                            }),
+                                                        )),
+                                                )
                                         }))
                                         .into_any_element()
                                 }),
@@ -5758,11 +6482,30 @@ impl ControlPanelView {
                             palette,
                             cx.listener(|this, _, _, cx| this.close_usage_modals(cx)),
                         ))
+                        .when(is_editing, |this| {
+                            this.child(usage_btn(
+                                "btn-usage-solo-window-cancel-edit",
+                                "usage.modal.solo_window.cancel_edit",
+                                "取消编辑",
+                                PanelBtnStyle::Secondary,
+                                !modal.submitting,
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(m) = this.usage.solo_window_modal.as_mut() {
+                                        m.editing_window_id = None;
+                                        m.error = None;
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                        })
                         .child(usage_btn(
                             "btn-usage-solo-window-submit",
                             "usage.modal.solo_window.submit",
                             if modal.submitting {
                                 "保存中…"
+                            } else if is_editing {
+                                "保存修改"
                             } else {
                                 "添加独享时段"
                             },
@@ -5800,6 +6543,12 @@ impl ControlPanelView {
                 .read(cx)
                 .value()
                 .to_string();
+            let weekly_pool_raw = self
+                .usage_inputs
+                .account_weekly_pool_usd
+                .read(cx)
+                .value()
+                .to_string();
             let tier = self.usage_inputs.account_tier.clone();
             let is_family = self.usage_inputs.account_family_pool;
             let pending_fp = self.usage_inputs.account_auto_match_fp.clone();
@@ -5808,15 +6557,24 @@ impl ControlPanelView {
             let validation =
                 validate_usage_account_form(&id_raw, &label_raw, &tier, is_family, &share_raw);
             let fp_validation = validate_auto_match_fingerprint(&pending_fp);
+            let pool_validation = if is_family {
+                parse_manual_weekly_pool_usd(&weekly_pool_raw)
+            } else {
+                Ok(None)
+            };
             let has_user_input = !id_raw.trim().is_empty() || !label_raw.trim().is_empty();
             let live_err = if has_user_input {
                 validation.as_ref().err().cloned()
             } else {
                 None
             }
+            .or_else(|| pool_validation.as_ref().err().cloned())
             .or_else(|| fp_validation.as_ref().err().cloned());
             let shown_error = modal.error.clone().or(live_err);
-            let can_submit = !modal.submitting && validation.is_ok() && fp_validation.is_ok();
+            let can_submit = !modal.submitting
+                && validation.is_ok()
+                && pool_validation.is_ok()
+                && fp_validation.is_ok();
             let pending_fp_badge = (!pending_fp.trim().is_empty())
                 .then(|| format!("待绑定指纹：{}", fingerprint_short_display(&pending_fp)));
 
@@ -6139,7 +6897,21 @@ impl ControlPanelView {
                             &self.usage_inputs.account_share_pct,
                             modal.submitting,
                             palette,
-                        )),
+                        ))
+                        .when(is_family, |this| {
+                            let default_pool = default_weekly_pool_usd_for_tier(&tier);
+                            this.child(render_labeled_input(
+                                "usage-input-account-weekly-pool-usd",
+                                "usage.modal.account.weekly_pool_usd",
+                                "周额度等价 API 参考值（USD，可选）",
+                                Some(&format!(
+                                    "留空使用当前档位内置默认值（${default_pool:.0}）；用于拼车模式「参考周池」估算轨。"
+                                )),
+                                &self.usage_inputs.account_weekly_pool_usd,
+                                modal.submitting,
+                                palette,
+                            ))
+                        }),
                 )
                 // Pinned 1px-top-hairline Footer (GL-02: strictly outside scrolling body)
                 .child(

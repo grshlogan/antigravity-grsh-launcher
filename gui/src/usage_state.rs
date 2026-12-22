@@ -28,6 +28,9 @@ pub const AUTO_PROBE_MAX_RETRIES_PER_DUE: u32 = 4;
 pub struct UsageSoloWindowModal {
     pub account_id: String,
     pub account_label: String,
+    pub editing_window_id: Option<String>,
+    pub start_mode: String, // "exact" | "fingerprint_zero"
+    pub unbounded: bool,
     pub submitting: bool,
     pub error: Option<String>,
 }
@@ -476,6 +479,7 @@ pub struct UsagePageState {
     pub curve_session_id: Option<String>,
     pub curve_cache: Option<CachedCurvePrepared>,
     pub banner: Option<(SemanticTone, String)>,
+    pub last_cli_auth_required: bool,
     pub last_export_path: Option<String>,
 }
 
@@ -572,6 +576,7 @@ impl UsagePageState {
             curve_session_id: None,
             curve_cache: None,
             banner: None,
+            last_cli_auth_required: false,
             last_export_path: None,
         }
     }
@@ -960,6 +965,11 @@ pub fn sample_mock_dashboard() -> (UsageDashboard, UsageSessionDetail) {
                 family_share_5h_bucket: Some("gemini".into()),
                 family_share_weekly_bucket: Some("gemini".into()),
                 family_share_models,
+                manual_weekly_pool_usd: None,
+                effective_manual_weekly_pool_usd: 2400.0,
+                is_currently_solo: false,
+                active_solo_window_id: None,
+                solo_anomalies: Vec::new(),
             },
             UsageAccountSummary {
                 id: "pro-solo".into(),
@@ -982,6 +992,11 @@ pub fn sample_mock_dashboard() -> (UsageDashboard, UsageSessionDetail) {
                 family_share_5h_bucket: None,
                 family_share_weekly_bucket: None,
                 family_share_models: Vec::new(),
+                manual_weekly_pool_usd: None,
+                effective_manual_weekly_pool_usd: 400.0,
+                is_currently_solo: false,
+                active_solo_window_id: None,
+                solo_anomalies: Vec::new(),
             },
         ],
         unattributed_sessions: 1,
@@ -1010,7 +1025,8 @@ pub fn sample_mock_dashboard() -> (UsageDashboard, UsageSessionDetail) {
             id: "sw-1797720000000-1".into(),
             account_id: "ultra-family".into(),
             start_ms: 1_797_700_000_000,
-            end_ms: 1_797_718_000_000,
+            start_mode: "exact".into(),
+            end_ms: Some(1_797_718_000_000),
             note: "凌晨独享标定".into(),
             created_at_ms: 1_797_720_000_000,
         }],
