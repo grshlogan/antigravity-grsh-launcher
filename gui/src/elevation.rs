@@ -236,12 +236,59 @@ pub fn has_dot_dot_path_segment(after_scheme: &str) -> bool {
     };
     let rest = &after_scheme[path_start..];
     let path_end = rest.find(['?', '#']).unwrap_or(rest.len());
-    rest[..path_end].split('/').any(|seg| {
+    let path_only = &rest[..path_end];
+    if path_only.to_ascii_lowercase().contains("%2f") {
+        return true;
+    }
+    path_only.split('/').any(|seg| {
         seg == ".."
             || seg.eq_ignore_ascii_case("%2e%2e")
             || seg.eq_ignore_ascii_case("%2e.")
             || seg.eq_ignore_ascii_case(".%2e")
     })
+}
+
+fn parse_https_host_and_port(authority: &str) -> Option<&str> {
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let close_idx = after_open.find(']')?;
+        let ipv6_host = &after_open[..close_idx];
+        if ipv6_host.is_empty()
+            || !ipv6_host
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return None;
+        }
+        let remainder = &after_open[close_idx + 1..];
+        if !remainder.is_empty() {
+            let port_str = remainder.strip_prefix(':')?;
+            let port: u16 = port_str.parse().ok()?;
+            if port == 0 {
+                return None;
+            }
+        }
+        Some(ipv6_host)
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return None;
+        }
+        match authority.split_once(':') {
+            Some((host, port_str)) => {
+                if host.is_empty() || port_str.contains(':') {
+                    return None;
+                }
+                let port: u16 = port_str.parse().ok()?;
+                if port == 0 {
+                    return None;
+                }
+                Some(host)
+            }
+            None => Some(authority),
+        }
+    }
 }
 
 pub fn validate_external_https_url(url: &str) -> Result<String, String> {
@@ -258,10 +305,8 @@ pub fn validate_external_https_url(url: &str) -> Result<String, String> {
     };
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
-    let host = match authority.rsplit_once(':') {
-        Some((h, _port)) if !authority.starts_with('[') || authority.contains("]:") => h,
-        _ => authority,
-    };
+    let host = parse_https_host_and_port(authority)
+        .ok_or_else(|| "仅允许打开无凭据的合法 HTTPS 链接。".to_string())?;
     if host.is_empty() || has_dot_dot_path_segment(rest) {
         return Err("仅允许打开无凭据的合法 HTTPS 链接。".to_string());
     }
@@ -366,6 +411,23 @@ mod tests {
         assert!(validate_external_https_url(r"https://github.com\evil").is_err());
         assert!(validate_external_https_url("https://github.com/a/../b").is_err());
         assert!(validate_external_https_url("https://github.com/a/%2e%2e/b").is_err());
+        assert!(validate_external_https_url("https://github.com/a%2fb").is_err());
+        assert!(validate_external_https_url("https://github.com/a%2Fb").is_err());
+        assert!(validate_external_https_url("https://github.com/a/%2e%2e%2fb").is_err());
+        assert!(validate_external_https_url("https://example.com:443:8080/a").is_err());
+        assert!(validate_external_https_url("https://::1/a").is_err());
+        assert!(validate_external_https_url("https://example.com:/a").is_err());
+        assert!(validate_external_https_url("https://example.com:abc/a").is_err());
+        assert!(validate_external_https_url("https://[::1/a").is_err());
+        assert!(validate_external_https_url("https://[::1]:0/a").is_err());
+        assert_eq!(
+            validate_external_https_url("https://[::1]:8443/a").unwrap(),
+            "https://[::1]:8443/a"
+        );
+        assert_eq!(
+            validate_external_https_url("https://github.com/a?q=x%2Fy").unwrap(),
+            "https://github.com/a?q=x%2Fy"
+        );
         assert_eq!(
             validate_external_https_url("https://github.com/grshlogan/antigravity-grsh-launcher")
                 .unwrap(),

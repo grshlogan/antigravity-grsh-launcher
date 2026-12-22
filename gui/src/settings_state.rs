@@ -165,6 +165,17 @@ impl TargetPreset {
             (false, false) => vec![Self::CoreOnly],
         }
     }
+
+    pub fn reconcile_for(self, modules: &ag_settings::Modules) -> Self {
+        let has_app = matches!(self, Self::AppAndFirefox | Self::AppOnly) && modules.app;
+        let has_ff = matches!(self, Self::AppAndFirefox | Self::FirefoxOnly) && modules.firefox;
+        match (has_app, has_ff) {
+            (true, true) => Self::AppAndFirefox,
+            (true, false) => Self::AppOnly,
+            (false, true) => Self::FirefoxOnly,
+            (false, false) => Self::CoreOnly,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -672,6 +683,21 @@ impl SettingsDraft {
         if keep_boot_mode {
             self.bootstrap_network_mode = old_boot_mode;
         }
+    }
+
+    pub fn modules(&self) -> ag_settings::Modules {
+        ag_settings::Modules {
+            app: self.module_app,
+            hotspot: self.module_hotspot,
+            firefox: self.module_firefox,
+            langpack: self.module_langpack,
+            usage: self.module_usage,
+        }
+    }
+
+    pub fn reconcile_default_targets_for_modules(&mut self) {
+        let modules = self.modules();
+        self.default_targets = self.default_targets.reconcile_for(&modules);
     }
 }
 
@@ -2737,6 +2763,55 @@ mod tests {
         assert_eq!(
             TargetPreset::visible_for(&ff_only),
             vec![TargetPreset::FirefoxOnly, TargetPreset::CoreOnly]
+        );
+    }
+
+    #[test]
+    fn target_preset_reconcile_for_modules_and_diff() {
+        let app_and_ff = ag_settings::Modules {
+            app: true,
+            firefox: true,
+            ..Default::default()
+        };
+        let app_off_ff_on = ag_settings::Modules {
+            app: false,
+            firefox: true,
+            ..Default::default()
+        };
+        let pure_cli = ag_settings::Modules {
+            app: false,
+            firefox: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            TargetPreset::AppAndFirefox.reconcile_for(&app_and_ff),
+            TargetPreset::AppAndFirefox
+        );
+        assert_eq!(
+            TargetPreset::AppAndFirefox.reconcile_for(&app_off_ff_on),
+            TargetPreset::FirefoxOnly
+        );
+        assert_eq!(
+            TargetPreset::AppOnly.reconcile_for(&pure_cli),
+            TargetPreset::CoreOnly
+        );
+
+        let base = SettingsDraft {
+            module_app: true,
+            module_firefox: false,
+            default_targets: TargetPreset::AppOnly,
+            ..Default::default()
+        };
+        let mut draft = base.clone();
+        draft.module_app = false;
+        draft.reconcile_default_targets_for_modules();
+        assert_eq!(draft.default_targets, TargetPreset::CoreOnly);
+
+        let edits = diff_draft(&base, &draft);
+        assert!(
+            edits
+                .iter()
+                .any(|e| { e.key == "lifecycle.default_targets" && e.value == Ok(json!([])) })
         );
     }
 }

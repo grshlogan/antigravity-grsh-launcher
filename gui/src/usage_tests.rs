@@ -13,10 +13,10 @@ use crate::{
     usage_charts::{is_ttl_warning, translate_ttl_source},
     usage_settings::{
         CAPSULE_SLOT_OPTIONS, family_share_tone, format_auto_probe_status_summary,
-        format_solo_window_range, parse_action_error, parse_manual_weekly_pool_usd,
-        parse_solo_window_datetime_ms, parse_yyyy_mm_dd_utc_ms, validate_auto_match_fingerprint,
-        validate_capsule_thresholds, validate_price_override_row,
-        validate_quota_probe_interval_min, validate_solo_window_form,
+        format_calibration_fit_meta, format_solo_window_range, parse_action_error,
+        parse_manual_weekly_pool_usd, parse_solo_window_datetime_ms, parse_yyyy_mm_dd_utc_ms,
+        resolve_display_family_share, validate_auto_match_fingerprint, validate_capsule_thresholds,
+        validate_price_override_row, validate_quota_probe_interval_min, validate_solo_window_form,
         validate_solo_window_submission, validate_usage_account_form, validate_usd_cny_rate,
     },
     usage_state::{UsagePageState, sample_mock_dashboard},
@@ -466,12 +466,42 @@ fn quota_probe_solo_window_and_account_form_validators_enforce_contract_bounds()
     assert!(validate_quota_probe_interval_min("-1").is_err());
     assert!(validate_quota_probe_interval_min("abc").is_err());
 
-    // Solo window datetime parser supports UTC+8 local format and ISO-8601
+    // R03-F05: Solo window datetime parser delegates to ag_settings::parse_flexible_datetime_ms
+    // using local OS timezone offset and supports slash/underscore/lowercase-t/±HHMM forms.
+    let local_offset = ag_settings::local_timezone_offset_minutes();
     let start_local =
-        parse_solo_window_datetime_ms("2026-12-21 01:00").expect("UTC+8 local start must parse");
+        parse_solo_window_datetime_ms("2026-12-21 01:00").expect("local start must parse");
+    assert_eq!(
+        start_local,
+        ag_settings::parse_flexible_datetime_ms("2026-12-21 01:00", local_offset)
+            .expect("ag_settings must parse local start")
+    );
     let start_iso =
         parse_solo_window_datetime_ms("2026-12-20T17:00:00Z").expect("ISO-8601 start must parse");
-    assert_eq!(start_local, start_iso);
+    assert_eq!(
+        parse_solo_window_datetime_ms("2026-12-21 01:00+0800").expect("+0800 must parse"),
+        start_iso
+    );
+    assert_eq!(
+        parse_solo_window_datetime_ms("2026-12-21T01:00:00+08:00").expect("+08:00 must parse"),
+        start_iso
+    );
+    let dec22_ref =
+        ag_settings::parse_flexible_datetime_ms("2026-12-22 01:00", local_offset).unwrap();
+    assert_eq!(
+        parse_solo_window_datetime_ms("2026/12/22 01:00").expect("slash form must parse"),
+        dec22_ref
+    );
+    assert_eq!(
+        parse_solo_window_datetime_ms("2026-12-22_01:00").expect("underscore form must parse"),
+        dec22_ref
+    );
+    assert_eq!(
+        parse_solo_window_datetime_ms("2026-12-22t01:00").expect("lowercase t form must parse"),
+        dec22_ref
+    );
+    assert!(parse_solo_window_datetime_ms("1970-01-01T00:00:00Z").is_err());
+    assert!(parse_solo_window_datetime_ms("1970-01-02T00:00:00Z").is_err());
 
     // Solo window form validation (>=10m, no 24h cap, start < end, no sensitive tokens)
     let (s_ms, e_ms, note) =
@@ -3170,6 +3200,151 @@ fn accounts_view_b07_cli_auth_solo_timeline_dual_track_and_anomalies(cx: &mut Te
                 .try_find("usage-input-account-weekly-pool-usd")
                 .is_some()
         );
+    })
+    .unwrap();
+}
+
+#[test]
+fn r03_f02_and_f06_display_share_and_manual_reference_fit_meta() {
+    let manual = crate::model::UsageCalibrationEstimate {
+        formula_id: "manual_reference".into(),
+        calibration_method: "manual_reference".into(),
+        window: "5h".into(),
+        bucket: "gemini".into(),
+        pool_capacity_usd_est: 2400.0,
+        sample_count: 0,
+        pool_used_delta_pct: 20.0,
+        my_est_pct: 10.0,
+        others_est_pct: 10.0,
+        budget_pct: 50.0,
+        level: "ok".into(),
+        precision: "estimated".into(),
+        truncated_by_pool_cap: true,
+        ..Default::default()
+    };
+    let meta = format_calibration_fit_meta(&manual);
+    assert_eq!(meta, "手动参考池容 $2400");
+    assert!(!meta.contains("0组"));
+
+    let solo_acct = UsageAccountSummary {
+        id: "ultra-solo".into(),
+        is_family_pool: true,
+        is_currently_solo: true,
+        share_budget_pct: 50.0,
+        family_share_5h_bucket: Some("gemini".into()),
+        family_share_5h: Some(UsageFamilyShare {
+            window: "5h".into(),
+            pool_used_delta_pct: 20.0,
+            my_est_pct: 20.0,
+            others_est_pct: 0.0,
+            budget_pct: 50.0,
+            level: "ok".into(),
+            precision: "exact_solo".into(),
+            formula_id: "manual_reference".into(),
+            truncated_by_pool_cap: false,
+        }),
+        ..Default::default()
+    };
+    let resolved = resolve_display_family_share(&solo_acct, &manual);
+    assert_eq!(resolved.precision, "exact_solo");
+    assert!((resolved.my_est_pct - 20.0).abs() < 1e-9);
+    assert!((resolved.others_est_pct - 0.0).abs() < 1e-9);
+    assert!(!resolved.truncated_by_pool_cap);
+    assert_eq!(resolved.formula_id, "manual_reference");
+
+    // Non-primary model falls back to enforcing exact_solo directly from pool_used_delta_pct.
+    let mut other_bucket = manual.clone();
+    other_bucket.bucket = "3p".into();
+    other_bucket.pool_used_delta_pct = 45.0;
+    other_bucket.my_est_pct = 12.0;
+    other_bucket.others_est_pct = 33.0;
+    let resolved_other = resolve_display_family_share(&solo_acct, &other_bucket);
+    assert_eq!(resolved_other.precision, "exact_solo");
+    assert!((resolved_other.my_est_pct - 45.0).abs() < 1e-9);
+    assert!((resolved_other.others_est_pct - 0.0).abs() < 1e-9);
+    assert_eq!(resolved_other.level, "warn");
+    assert!(!resolved_other.truncated_by_pool_cap);
+}
+
+#[gpui_kit::test]
+fn r03_f06_hidden_pool_input_ignored_and_solo_note_shows_live_error(cx: &mut TestAppContext) {
+    let saved_payloads = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let saved_clone = Arc::clone(&saved_payloads);
+    let (handle, view, _, _) =
+        open_headless_usage_panel_sized(cx, 1280.0, 900.0, move |action, payload| {
+            if action == "SaveUsageAccount" {
+                saved_clone.lock().unwrap().push(payload.clone());
+            }
+            Ok(json!({ "ok": true, "data": {} }))
+        });
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |panel, cx| {
+            let (dash, _) = sample_mock_dashboard();
+            panel.usage.ledger = dash.ledger.clone().unwrap_or_default();
+            panel.usage.dashboard = dash;
+            panel.usage.loaded = true;
+            panel.usage.sub_view = crate::model::UsageSubView::Accounts;
+            panel.state.page = Page::Usage;
+            panel.usage.loading = false;
+            panel.usage.action_busy = false;
+            cx.notify();
+        });
+        window.render_frame(cx);
+
+        // 1. Non-family account modal ignores invalid hidden weekly pool USD input.
+        window.click("btn-usage-add-account", cx);
+        window.render_frame(cx);
+        view.update(cx, |panel, cx| {
+            panel
+                .usage_inputs
+                .account_id
+                .update(cx, |inp, cx| inp.set_value("solo-clean", window, cx));
+            panel
+                .usage_inputs
+                .account_label
+                .update(cx, |inp, cx| inp.set_value("独享测试号", window, cx));
+            panel.usage_inputs.account_family_pool = false;
+            panel
+                .usage_inputs
+                .account_share_pct
+                .update(cx, |inp, cx| inp.set_value("100.0", window, cx));
+            panel
+                .usage_inputs
+                .account_weekly_pool_usd
+                .update(cx, |inp, cx| inp.set_value("abc", window, cx));
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("usage-modal-account-error").is_none());
+        window.click("btn-usage-account-submit", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    {
+        let payloads = saved_payloads.lock().unwrap();
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["account"]["id"], json!("solo-clean"));
+        assert!(payloads[0]["account"]["manual_weekly_pool_usd"].is_null());
+    }
+
+    // 2. fingerprint_zero + unbounded displays live error for invalid note immediately.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("btn-usage-solo-window-ultra-family", cx);
+        window.render_frame(cx);
+        window.click("btn-usage-solo-start-fp-zero", cx);
+        window.click("btn-usage-solo-end-unbounded", cx);
+        view.update(cx, |panel, cx| {
+            panel
+                .usage_inputs
+                .solo_window_note
+                .update(cx, |inp, cx| inp.set_value("leak@example.com", window, cx));
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("usage-modal-solo-window-error").is_some());
     })
     .unwrap();
 }

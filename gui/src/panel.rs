@@ -76,6 +76,8 @@ pub struct ControlPanelView {
     pub(crate) cli_integration: Option<crate::model::CliIntegrationInfo>,
     pub(crate) cli_integration_loading: bool,
     pub(crate) cli_copied_notice: Option<String>,
+    pub(crate) cli_copied_notice_gen: u64,
+    pub(crate) _cli_copied_notice_timer: Option<Task<()>>,
     pub(crate) close_blocked_notice: Option<String>,
     proxy_profile_select: Entity<SelectState<SearchableVec<SharedString>>>,
     search_input: Entity<InputState>,
@@ -247,6 +249,8 @@ impl ControlPanelView {
             cli_integration: None,
             cli_integration_loading: false,
             cli_copied_notice: None,
+            cli_copied_notice_gen: 0,
+            _cli_copied_notice_timer: None,
             close_blocked_notice: None,
             proxy_profile_select,
             search_input,
@@ -826,9 +830,29 @@ impl ControlPanelView {
         cx.notify();
     }
 
+    pub(crate) fn clear_cli_copied_notice(&mut self) {
+        self.cli_copied_notice_gen = self.cli_copied_notice_gen.wrapping_add(1);
+        self._cli_copied_notice_timer = None;
+        self.cli_copied_notice = None;
+    }
+
     pub fn copy_cli_snippet(&mut self, text: String, label: &'static str, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.cli_copied_notice = Some(format!("已复制{label}到剪贴板。"));
+        self.cli_copied_notice_gen = self.cli_copied_notice_gen.wrapping_add(1);
+        let timer_gen = self.cli_copied_notice_gen;
+        self._cli_copied_notice_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(4)).await;
+            if let Some(entity) = this.upgrade() {
+                entity.update(cx, |panel, cx| {
+                    if panel.cli_copied_notice_gen == timer_gen {
+                        panel.cli_copied_notice = None;
+                        panel._cli_copied_notice_timer = None;
+                        cx.notify();
+                    }
+                });
+            }
+        }));
         self.state.push_activity(
             "复制 CLI 命令",
             SemanticTone::Info,
@@ -1078,6 +1102,7 @@ impl ControlPanelView {
 
     pub fn select_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.page != page {
+            self.clear_cli_copied_notice();
             self.state.page = page;
             if page == Page::Settings && !self.settings.is_busy() {
                 if !self.settings.loaded {
@@ -1107,6 +1132,7 @@ impl ControlPanelView {
             self.reload_usage_dashboard(false, cx);
         }
         if page_changed || view_changed {
+            self.clear_cli_copied_notice();
             self.sync_usage_ttl_timer(cx);
             cx.notify();
         }
@@ -1138,6 +1164,9 @@ impl ControlPanelView {
         } else {
             SettingsTab::General
         };
+        if self.settings.active_tab != resolved_tab {
+            self.clear_cli_copied_notice();
+        }
         self.settings.active_tab = resolved_tab;
         if resolved_tab == SettingsTab::Components
             && !self.components.loaded

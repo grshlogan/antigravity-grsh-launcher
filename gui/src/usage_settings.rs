@@ -343,82 +343,6 @@ pub fn validate_auto_match_fingerprint(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-fn parse_iso_8601_utc_ms(text: &str) -> Option<i64> {
-    let trimmed = text.trim();
-    let (core, offset_ms): (&str, i64) = if let Some(rest) = trimmed.strip_suffix('Z') {
-        (rest, 0)
-    } else if let Some(rest) = trimmed.strip_suffix('z') {
-        (rest, 0)
-    } else if trimmed.len() >= 6 {
-        let split = trimmed.len() - 6;
-        let suffix = trimmed.get(split..)?;
-        let sign = match suffix.as_bytes().first()? {
-            b'+' => 1_i64,
-            b'-' => -1_i64,
-            _ => return None,
-        };
-        if suffix.as_bytes().get(3) != Some(&b':') {
-            return None;
-        }
-        let oh: i64 = suffix.get(1..3)?.parse().ok()?;
-        let om: i64 = suffix.get(4..6)?.parse().ok()?;
-        if !(0..=23).contains(&oh) || !(0..=59).contains(&om) {
-            return None;
-        }
-        (trimmed.get(..split)?, sign * (oh * 3600 + om * 60) * 1000)
-    } else {
-        return None;
-    };
-    let (date, time) = core.split_once('T')?;
-    let mut d = date.split('-');
-    let year: i64 = d.next()?.parse().ok()?;
-    let month: i64 = d.next()?.parse().ok()?;
-    let day: i64 = d.next()?.parse().ok()?;
-    if d.next().is_some() || !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
-        return None;
-    }
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let days_in_month = [
-        31,
-        if leap { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ][month as usize - 1];
-    if !(1..=days_in_month).contains(&day) {
-        return None;
-    }
-    let (time, frac) = time.split_once('.').unwrap_or((time, ""));
-    let mut t = time.split(':');
-    let hour: i64 = t.next()?.parse().ok()?;
-    let minute: i64 = t.next()?.parse().ok()?;
-    let second: i64 = t.next()?.parse().ok()?;
-    if t.next().is_some()
-        || !(0..24).contains(&hour)
-        || !(0..60).contains(&minute)
-        || !(0..60).contains(&second)
-        || frac.len() > 9
-        || !frac.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let millis: i64 = format!("{frac:0<3}")[..3].parse().ok()?;
-    let y = year - i64::from(month <= 2);
-    let era = y / 400;
-    let yoe = y - era * 400;
-    let mp = month + if month > 2 { -3 } else { 9 };
-    let days =
-        era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * mp + 2) / 5 + day - 1 - 719468;
-    Some(((days * 24 + hour) * 60 * 60 + minute * 60 + second) * 1000 + millis - offset_ms)
-}
-
 const UTC8_OFFSET_MS: i64 = 8 * 3_600_000;
 const SOLO_WINDOW_MIN_DURATION_MS: u64 = 10 * 60_000;
 
@@ -441,35 +365,6 @@ fn civil_from_days_ymd(z: i64) -> (i64, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + i64::from(m <= 2);
     (year, m as u32, d as u32)
-}
-
-fn days_from_civil_ymd(year: i64, month: i64, day: i64) -> Option<i64> {
-    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
-        return None;
-    }
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let dim = [
-        31,
-        if leap { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ][month as usize - 1];
-    if !(1..=dim).contains(&day) {
-        return None;
-    }
-    let y = year - i64::from(month <= 2);
-    let era = y / 400;
-    let yoe = y - era * 400;
-    let mp = month + if month > 2 { -3 } else { 9 };
-    Some(era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * mp + 2) / 5 + day - 1 - 719_468)
 }
 
 pub fn format_utc8_datetime_full(ts_ms: u64) -> String {
@@ -507,46 +402,18 @@ pub fn parse_solo_window_datetime_ms(raw: &str) -> Result<u64, String> {
     if trimmed.is_empty() {
         return Err("请输入起止时间（例如 2026-12-21 01:00 或 ISO-8601）。".into());
     }
-    if let Some(ms) = parse_iso_8601_utc_ms(trimmed)
-        && ms > EPOCH_SENTINEL_MS
-    {
-        return Ok(ms as u64);
-    }
-    let normalized = trimmed.replace('T', " ");
-    let (date_part, time_part) = normalized
-        .split_once(' ')
-        .ok_or_else(|| "时间格式无效，请使用 YYYY-MM-DD HH:MM（UTC+8）或 ISO-8601。".to_string())?;
-    let mut d = date_part.trim().split('-');
-    let (Some(ys), Some(ms_s), Some(ds), None) = (d.next(), d.next(), d.next(), d.next()) else {
-        return Err("日期格式无效，请使用 YYYY-MM-DD HH:MM（UTC+8）。".into());
-    };
-    let (Ok(year), Ok(month), Ok(day)) =
-        (ys.parse::<i64>(), ms_s.parse::<i64>(), ds.parse::<i64>())
-    else {
-        return Err("日期须为合法数字，请使用 YYYY-MM-DD HH:MM（UTC+8）。".into());
-    };
-    let days = days_from_civil_ymd(year, month, day)
-        .ok_or_else(|| "日期超出有效范围，请检查年/月/日。".to_string())?;
-    let mut t = time_part.trim().split(':');
-    let hs = t.next().unwrap_or("");
-    let mins = t.next().unwrap_or("");
-    let secs = t.next().unwrap_or("0");
-    if t.next().is_some() || hs.is_empty() || mins.is_empty() {
-        return Err("时间格式无效，请使用 HH:MM 或 HH:MM:SS（UTC+8）。".into());
-    }
-    let (Ok(hour), Ok(minute), Ok(second)) =
-        (hs.parse::<i64>(), mins.parse::<i64>(), secs.parse::<i64>())
-    else {
-        return Err("时/分/秒须为合法整数（UTC+8）。".into());
-    };
-    if !(0..24).contains(&hour) || !(0..60).contains(&minute) || !(0..60).contains(&second) {
-        return Err("时间须满足 00:00–23:59。".into());
-    }
-    let utc_ms = (days * 86_400 + hour * 3600 + minute * 60 + second) * 1000 - UTC8_OFFSET_MS;
-    if utc_ms <= EPOCH_SENTINEL_MS {
+    let utc_ms = ag_settings::parse_flexible_datetime_ms(
+        trimmed,
+        ag_settings::local_timezone_offset_minutes(),
+    )
+    .ok_or_else(|| {
+        "时间格式无效，请使用 YYYY-MM-DD HH:MM、YYYY/MM/DD HH:MM 或 ISO-8601（支持时区偏移）。"
+            .to_string()
+    })?;
+    if utc_ms <= EPOCH_SENTINEL_MS as u64 {
         return Err("时间早于有效纪元，请重新输入。".into());
     }
-    Ok(utc_ms as u64)
+    Ok(utc_ms)
 }
 
 fn note_looks_sensitive(note: &str) -> bool {
@@ -1223,7 +1090,8 @@ fn usage_segment_pill(
 }
 
 fn render_precision_tag(precision: &str, palette: PanelPalette) -> impl IntoElement + use<> {
-    let is_exact = precision.eq_ignore_ascii_case("exact");
+    let is_exact =
+        precision.eq_ignore_ascii_case("exact") || precision.eq_ignore_ascii_case("exact_solo");
     let (bg, fg) = if is_exact {
         (palette.accent_soft, palette.accent_text)
     } else {
@@ -1436,6 +1304,98 @@ fn snr_badge_label(snr_level: &str) -> Option<&'static str> {
     }
 }
 
+pub(crate) fn format_calibration_fit_meta(c: &UsageCalibrationEstimate) -> String {
+    if c.formula_id == "builtin_default" || c.calibration_method == "builtin_default" {
+        format!("默认池容 ${:.0}", c.pool_capacity_usd_est)
+    } else if c.formula_id == "manual_reference" || c.calibration_method == "manual_reference" {
+        format!("手动参考池容 ${:.0}", c.pool_capacity_usd_est)
+    } else {
+        let mut parts = vec![format!(
+            "池容 ${:.0} · {}组",
+            c.pool_capacity_usd_est, c.sample_count
+        )];
+        if c.uncertainty_pct_est.is_finite() && c.uncertainty_pct_est > 0.0 {
+            parts.push(format!("±{:.1}%", c.uncertainty_pct_est));
+        }
+        if let Some(snr) = snr_badge_label(&c.snr_level) {
+            parts.push(snr.to_string());
+        }
+        if let Some(r2) = c.r_squared.filter(|v| v.is_finite()) {
+            parts.push(format!("R²={r2:.3}"));
+        }
+        parts.join(" · ")
+    }
+}
+
+fn enforce_exact_solo_share(share: &mut UsageFamilyShare, fallback_budget_pct: f64) {
+    let budget = if share.budget_pct.is_finite() && share.budget_pct > 0.0 {
+        share.budget_pct
+    } else {
+        fallback_budget_pct
+    };
+    share.my_est_pct = share.pool_used_delta_pct;
+    share.others_est_pct = 0.0;
+    share.precision = "exact_solo".into();
+    share.truncated_by_pool_cap = false;
+    share.level = if budget <= 0.0 {
+        if share.my_est_pct > 0.0 { "over" } else { "ok" }
+    } else if share.my_est_pct >= budget {
+        "over"
+    } else if share.my_est_pct >= budget * 0.8 {
+        "warn"
+    } else {
+        "ok"
+    }
+    .into();
+}
+
+pub(crate) fn resolve_display_family_share(
+    account: &UsageAccountSummary,
+    m: &UsageCalibrationEstimate,
+) -> UsageFamilyShare {
+    let mut share = UsageFamilyShare {
+        window: m.window.clone(),
+        pool_used_delta_pct: m.pool_used_delta_pct,
+        my_est_pct: m.my_est_pct,
+        others_est_pct: m.others_est_pct,
+        budget_pct: m.budget_pct,
+        level: m.level.clone(),
+        precision: m.precision.clone(),
+        formula_id: m.formula_id.clone(),
+        truncated_by_pool_cap: m.truncated_by_pool_cap,
+    };
+    if account.is_currently_solo {
+        let is_weekly = m.window.eq_ignore_ascii_case("weekly");
+        let (backend_share, backend_bucket) = if is_weekly {
+            (
+                account.family_share_weekly.as_ref(),
+                account.family_share_weekly_bucket.as_deref(),
+            )
+        } else {
+            (
+                account.family_share_5h.as_ref(),
+                account.family_share_5h_bucket.as_deref(),
+            )
+        };
+        if let Some(bs) = backend_share {
+            let bucket_matches = backend_bucket.map(|b| b.trim().is_empty()).unwrap_or(true)
+                || m.bucket.trim().is_empty()
+                || backend_bucket.is_some_and(|b| b.eq_ignore_ascii_case(m.bucket.trim()));
+            if bucket_matches && bs.precision.eq_ignore_ascii_case("exact_solo") {
+                share.pool_used_delta_pct = bs.pool_used_delta_pct;
+                share.my_est_pct = bs.my_est_pct;
+                share.others_est_pct = bs.others_est_pct;
+                share.budget_pct = bs.budget_pct;
+                share.level = bs.level.clone();
+                share.precision = bs.precision.clone();
+                share.truncated_by_pool_cap = bs.truncated_by_pool_cap;
+            }
+        }
+        enforce_exact_solo_share(&mut share, account.share_budget_pct);
+    }
+    share
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_family_share_window_row(
     acct_id: &str,
@@ -1448,8 +1408,8 @@ fn render_family_share_window_row(
     mono: SharedString,
 ) -> AnyElement {
     let tone = family_share_tone(share_budget_pct, Some(share));
-    let is_truncated =
-        share.truncated_by_pool_cap || calib.is_some_and(|c| c.truncated_by_pool_cap);
+    let is_truncated = !share.precision.eq_ignore_ascii_case("exact_solo")
+        && (share.truncated_by_pool_cap || calib.is_some_and(|c| c.truncated_by_pool_cap));
     let (bar_fg, headline_fg, state_tag, state_bg, state_fg): (
         Hsla,
         Hsla,
@@ -1510,26 +1470,7 @@ fn render_family_share_window_row(
         "{scope_label} · 个人 {:.1}%/{:.1}%",
         share.my_est_pct, budget
     );
-    let fit_meta = calib.map(|c| {
-        if c.formula_id == "builtin_default" || c.calibration_method == "builtin_default" {
-            format!("默认池容 ${:.0}", c.pool_capacity_usd_est)
-        } else {
-            let mut parts = vec![format!(
-                "池容 ${:.0} · {}组",
-                c.pool_capacity_usd_est, c.sample_count
-            )];
-            if c.uncertainty_pct_est.is_finite() && c.uncertainty_pct_est > 0.0 {
-                parts.push(format!("±{:.1}%", c.uncertainty_pct_est));
-            }
-            if let Some(snr) = snr_badge_label(&c.snr_level) {
-                parts.push(snr.to_string());
-            }
-            if let Some(r2) = c.r_squared.filter(|v| v.is_finite()) {
-                parts.push(format!("R²={r2:.3}"));
-            }
-            parts.join(" · ")
-        }
-    });
+    let fit_meta = calib.map(format_calibration_fit_meta);
     let is_derived_5h = calib.is_some_and(|c| c.calibration_method == "derived_from_5h");
     let detail_line = if is_truncated {
         format!(
@@ -1551,7 +1492,10 @@ fn render_family_share_window_row(
             "usage.account.{acct_id}.family_share.{win_key}"
         )))
         .role(Role::Group)
-        .aria_label(format!("{summary_line}（{state_tag}）"))
+        .aria_label(format!(
+            "{summary_line}（{state_tag} · {}）",
+            precision_badge_text(share.precision.as_str())
+        ))
         .test_support()
         .w_full()
         .px(px(4.))
@@ -2561,21 +2505,25 @@ impl ControlPanelView {
                     return;
                 }
             };
-        let weekly_pool_raw = self
-            .usage_inputs
-            .account_weekly_pool_usd
-            .read(cx)
-            .value()
-            .to_string();
-        let manual_weekly_pool_usd = match parse_manual_weekly_pool_usd(&weekly_pool_raw) {
-            Ok(v) => v,
-            Err(err) => {
-                if let Some(m) = self.usage.account_modal.as_mut() {
-                    m.error = Some(err);
+        let manual_weekly_pool_usd = if is_family {
+            let weekly_pool_raw = self
+                .usage_inputs
+                .account_weekly_pool_usd
+                .read(cx)
+                .value()
+                .to_string();
+            match parse_manual_weekly_pool_usd(&weekly_pool_raw) {
+                Ok(v) => v,
+                Err(err) => {
+                    if let Some(m) = self.usage.account_modal.as_mut() {
+                        m.error = Some(err);
+                    }
+                    cx.notify();
+                    return;
                 }
-                cx.notify();
-                return;
             }
+        } else {
+            None
         };
         validated.manual_weekly_pool_usd = manual_weekly_pool_usd;
         validated.auto_match_fingerprint = validated_fp;
@@ -3736,7 +3684,10 @@ impl ControlPanelView {
         };
         let cny_est = account.attributed_cost_usd_est * usd_cny_rate;
 
-        let family_block: Option<AnyElement> = account.is_family_pool.then(|| {
+        let family_block: Option<AnyElement> = (account.is_family_pool
+            || account.is_currently_solo
+            || !account.family_share_models.is_empty())
+        .then(|| {
             let models_for_formula = |fid: &str| -> Vec<&UsageCalibrationEstimate> {
                 account
                     .family_share_models
@@ -3863,16 +3814,11 @@ impl ControlPanelView {
             let rows_el: AnyElement = if !active_models.is_empty() {
                 let mut rows = Vec::with_capacity(active_models.len());
                 for m in &active_models {
-                    let share = UsageFamilyShare {
-                        window: m.window.clone(),
-                        pool_used_delta_pct: m.pool_used_delta_pct,
-                        my_est_pct: m.my_est_pct,
-                        others_est_pct: m.others_est_pct,
-                        budget_pct: m.budget_pct,
-                        level: m.level.clone(),
-                        precision: m.precision.clone(),
-                        formula_id: m.formula_id.clone(),
-                        truncated_by_pool_cap: m.truncated_by_pool_cap,
+                    let share = resolve_display_family_share(account, m);
+                    let row_budget = if share.budget_pct.is_finite() && share.budget_pct > 0.0 {
+                        share.budget_pct
+                    } else {
+                        account.share_budget_pct
                     };
                     let win_key = if m.window.eq_ignore_ascii_case("weekly") {
                         "weekly"
@@ -3888,7 +3834,7 @@ impl ControlPanelView {
                                 &acct_id,
                                 win_key,
                                 bucket_opt,
-                                m.budget_pct,
+                                row_budget,
                                 &share,
                                 Some(m),
                                 palette,
@@ -3925,13 +3871,20 @@ impl ControlPanelView {
                             }),
                     );
                 }
+                let group_aria = if account.is_currently_solo {
+                    format!("独享直信额度窗口（共 {} 个窗口）", rows.len())
+                } else if !account.is_family_pool {
+                    format!("本账号额度与反推窗口（共 {} 个窗口）", rows.len())
+                } else {
+                    format!("家庭共享池份额估算（共 {} 个窗口）", rows.len())
+                };
                 v_flex()
                     .id(SharedString::from(format!("usage-family-bar-{acct_id}")))
                     .accessibility_id(SharedString::from(format!(
                         "usage.account.{acct_id}.family_share"
                     )))
                     .role(Role::Group)
-                    .aria_label(format!("家庭共享池份额估算（共 {} 个窗口）", rows.len()))
+                    .aria_label(group_aria)
                     .test_support()
                     .w_full()
                     .gap(px(5.))
@@ -3993,24 +3946,35 @@ impl ControlPanelView {
                 } else {
                     let mut rows = Vec::with_capacity(shares.len());
                     for (win_key, bucket_opt, share) in shares {
+                        let mut owned_share = share.clone();
+                        if account.is_currently_solo {
+                            enforce_exact_solo_share(&mut owned_share, account.share_budget_pct);
+                        }
                         rows.push(render_family_share_window_row(
                             &acct_id,
                             win_key,
                             bucket_opt,
                             account.share_budget_pct,
-                            share,
+                            &owned_share,
                             None,
                             palette,
                             mono.clone(),
                         ));
                     }
+                    let group_aria = if account.is_currently_solo {
+                        format!("独享直信额度窗口（共 {} 个窗口）", rows.len())
+                    } else if !account.is_family_pool {
+                        format!("本账号额度与反推窗口（共 {} 个窗口）", rows.len())
+                    } else {
+                        format!("家庭共享池份额估算（共 {} 个窗口）", rows.len())
+                    };
                     v_flex()
                         .id(SharedString::from(format!("usage-family-bar-{acct_id}")))
                         .accessibility_id(SharedString::from(format!(
                             "usage.account.{acct_id}.family_share"
                         )))
                         .role(Role::Group)
-                        .aria_label(format!("家庭共享池份额估算（共 {} 个窗口）", rows.len()))
+                        .aria_label(group_aria)
                         .test_support()
                         .w_full()
                         .gap(px(5.))
@@ -6037,6 +6001,7 @@ impl ControlPanelView {
             let live_err = if (modal.start_mode != "fingerprint_zero"
                 && !start_raw.trim().is_empty())
                 || (!modal.unbounded && !end_raw.trim().is_empty())
+                || !note_raw.trim().is_empty()
             {
                 validation.as_ref().err().cloned()
             } else {

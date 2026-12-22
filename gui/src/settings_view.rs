@@ -3008,6 +3008,12 @@ impl ControlPanelView {
     ) -> impl IntoElement {
         let mono = cx.theme().mono_font_family.clone();
         let expanded = self.settings.lifecycle_expanded;
+        let visible_modules = self.active_modules();
+        let displayed_preset = self
+            .settings
+            .draft
+            .default_targets
+            .reconcile_for(&visible_modules);
         let summary = format!(
             "启动 {}ms · 停止 {}ms · 重试 {}×{}ms · 锁 {}ms · 控制 {}ms",
             self.settings.draft.start_timeout_ms,
@@ -3064,10 +3070,10 @@ impl ControlPanelView {
                                 .flex_wrap()
                                 .gap(px(6.))
                                 .children(
-                                    TargetPreset::visible_for(&self.active_modules())
+                                    TargetPreset::visible_for(&visible_modules)
                                         .into_iter()
                                         .map(|preset| {
-                                    let active = self.settings.draft.default_targets == preset;
+                                            let active = displayed_preset == preset;
                                     let locked =
                                         self.settings.is_busy() || self.settings.is_corrupted();
                                     BaseButton::new(preset.id())
@@ -3386,6 +3392,7 @@ impl ControlPanelView {
             Box::new(cx.listener(|this, checked: &bool, _, cx| {
                 if !this.settings.is_busy() && !this.settings.is_read_blocked() {
                     this.settings.draft.module_app = *checked;
+                    this.settings.draft.reconcile_default_targets_for_modules();
                     cx.notify();
                 }
             })),
@@ -3412,6 +3419,7 @@ impl ControlPanelView {
             Box::new(cx.listener(|this, checked: &bool, _, cx| {
                 if !this.settings.is_busy() && !this.settings.is_read_blocked() {
                     this.settings.draft.module_firefox = *checked;
+                    this.settings.draft.reconcile_default_targets_for_modules();
                     cx.notify();
                 }
             })),

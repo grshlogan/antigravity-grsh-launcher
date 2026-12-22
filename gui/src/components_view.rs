@@ -854,6 +854,9 @@ impl ControlPanelView {
                 this.child(
                     div()
                         .id("cli-copied-notice")
+                        .role(Role::Status)
+                        .aria_label(notice.clone())
+                        .test_support()
                         .text_size(px(11.))
                         .text_color(palette.success_fg)
                         .child(notice.clone()),
