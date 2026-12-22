@@ -214,7 +214,18 @@ impl Context {
         }
         self.clear_identity(Kind::Langpack)
     }
+    pub(super) fn assert_app_module_enabled(&self) -> Result<()> {
+        if !self.effective.modules.app {
+            return Err(ConfigError::new(
+                "MODULE_DISABLED",
+                "modules.app",
+                "桌面端 App 模块未启用（当前为纯 CLI 模式）。",
+            ));
+        }
+        Ok(())
+    }
     pub fn start_app(&mut self) -> Result<()> {
+        self.assert_app_module_enabled()?;
         self.assert_settings(false)?;
         let processes = win32::processes()?;
         if self.recorded(Kind::App, &processes).is_some() {

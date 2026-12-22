@@ -57,16 +57,85 @@ function Test-ReparsePoint {
     return (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
 }
 
+function Test-UnsafeRoot {
+    param([string]$Candidate)
+    if ($Candidate.StartsWith('\\')) {
+        return $true
+    }
+    $full = [System.IO.Path]::GetFullPath($Candidate).TrimEnd('\', '/')
+    if ($full.StartsWith('\\')) {
+        return $true
+    }
+    $driveRoot = [System.IO.Path]::GetPathRoot($full).TrimEnd('\', '/')
+    if ($full.Equals($driveRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $true
+    }
+    $systemSubtreeBlocked = @(
+        $env:SystemRoot,
+        $env:ProgramFiles,
+        ${env:ProgramFiles(x86)}
+    )
+    foreach ($b in $systemSubtreeBlocked) {
+        if (-not [string]::IsNullOrWhiteSpace($b)) {
+            $bNorm = [System.IO.Path]::GetFullPath($b).TrimEnd('\', '/')
+            if ($full.Equals($bNorm, [System.StringComparison]::OrdinalIgnoreCase) -or
+                $full.StartsWith($bNorm + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+                return $true
+            }
+        }
+    }
+    $usersParent = if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        Split-Path -Parent $env:USERPROFILE
+    } else {
+        ''
+    }
+    foreach ($b in @($usersParent, $env:USERPROFILE, $env:APPDATA, $env:LOCALAPPDATA)) {
+        if (-not [string]::IsNullOrWhiteSpace($b)) {
+            $bNorm = [System.IO.Path]::GetFullPath($b).TrimEnd('\', '/')
+            if ($full.Equals($bNorm, [System.StringComparison]::OrdinalIgnoreCase)) {
+                return $true
+            }
+        }
+    }
+    return $false
+}
+
+function Assert-NoReparseChain {
+    param(
+        [string]$BaseRoot,
+        [string]$TargetPath
+    )
+    $baseNorm = [System.IO.Path]::GetFullPath($BaseRoot).TrimEnd('\', '/')
+    $curr = [System.IO.Path]::GetFullPath($TargetPath)
+    while ($true) {
+        if (Test-ReparsePoint -PathToCheck $curr) {
+            Fail-Script -ExitCode 3 -Code 'REPARSE_POINT_DETECTED' -Message ("Refusing to traverse reparse point: {0}" -f $curr)
+        }
+        if ($curr.TrimEnd('\', '/').Equals($baseNorm, [System.StringComparison]::OrdinalIgnoreCase)) {
+            break
+        }
+        $parent = [System.IO.Path]::GetDirectoryName($curr)
+        if ([string]::IsNullOrEmpty($parent) -or $parent -eq $curr) {
+            break
+        }
+        $curr = $parent
+    }
+}
+
 function Copy-FileAtomicVerified {
     param(
         [string]$SourcePath,
-        [string]$DestinationPath
+        [string]$DestinationPath,
+        [string]$BaseRoot = ''
     )
     $parent = [System.IO.Path]::GetDirectoryName($DestinationPath)
     if (-not (Test-Path -LiteralPath $parent)) {
         New-Item -ItemType Directory -Path $parent -Force | Out-Null
     }
-    if (Test-ReparsePoint -PathToCheck $parent) {
+    if (-not [string]::IsNullOrWhiteSpace($BaseRoot)) {
+        Assert-NoReparseChain -BaseRoot $BaseRoot -TargetPath $parent
+    }
+    elseif (Test-ReparsePoint -PathToCheck $parent) {
         Fail-Script -ExitCode 3 -Code 'REPARSE_POINT_DETECTED' -Message ("Target directory is a reparse point: {0}" -f $parent)
     }
     $expectedSha = Get-FileHashHex -FilePath $SourcePath
@@ -95,11 +164,13 @@ function Copy-FileAtomicVerified {
     return $expectedSha
 }
 
+# Additive-only sync: copies current files into script/ and templates/ without deleting unknown target files.
 function Deploy-DirectoryTree {
     param(
         [string]$SourceDir,
         [string]$DestDir,
         [string]$RelPrefix,
+        [string]$BaseRoot,
         [System.Collections.Generic.List[object]]$ManifestList
     )
     if (-not (Test-Path -LiteralPath $SourceDir -PathType Container)) {
@@ -124,7 +195,7 @@ function Deploy-DirectoryTree {
             continue
         }
         $dstFile = Join-Path -Path $DestDir -ChildPath $rel
-        $sha = Copy-FileAtomicVerified -SourcePath $f.FullName -DestinationPath $dstFile
+        $sha = Copy-FileAtomicVerified -SourcePath $f.FullName -DestinationPath $dstFile -BaseRoot $BaseRoot
         $ManifestList.Add([ordered]@{
             path   = ($RelPrefix + '/' + $rel.Replace('\', '/'))
             sha256 = $sha
@@ -138,6 +209,9 @@ if (-not (Test-Path -LiteralPath $TargetRoot -PathType Container)) {
     Fail-Script -ExitCode 1 -Code 'TARGET_ROOT_NOT_FOUND' -Message ("TargetRoot does not exist: {0}" -f $TargetRoot)
 }
 $ResolvedTargetRoot = (Resolve-Path -LiteralPath $TargetRoot).Path.TrimEnd('\', '/')
+if (Test-UnsafeRoot -Candidate $ResolvedTargetRoot) {
+    Fail-Script -ExitCode 1 -Code 'ROOT_UNSAFE' -Message ("Refusing to deploy into system, UNC, or drive root: {0}" -f $ResolvedTargetRoot)
+}
 
 $EffectiveCargoTarget = if (-not [string]::IsNullOrWhiteSpace($TargetDir)) { $TargetDir } else { $env:CARGO_TARGET_DIR }
 if ([string]::IsNullOrWhiteSpace($EffectiveCargoTarget)) {
@@ -192,32 +266,63 @@ $builtExe = ($candidates | Sort-Object -Property LastWriteTimeUtc -Descending | 
 $timestamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
 $backupDir = Join-Path -Path $ResolvedTargetRoot -ChildPath ("backups\deploy-{0}" -f $timestamp)
 $priorExeSha = $null
-if (Test-Path -LiteralPath $TargetExe -PathType Leaf) {
+$builtAgCli = Join-Path -Path $releaseDir -ChildPath 'ag-cli.exe'
+$TargetAgCli = Join-Path -Path $ResolvedTargetRoot -ChildPath 'ag-cli.exe'
+$hasBuiltAgCli = Test-Path -LiteralPath $builtAgCli -PathType Leaf
+$priorAgCliSha = $null
+if ($hasBuiltAgCli) {
+    $runningCli = @(Get-CimInstance -ClassName Win32_Process | Where-Object {
+        $_.ExecutablePath -and $_.ExecutablePath.Equals($TargetAgCli, [System.StringComparison]::OrdinalIgnoreCase)
+    })
+    if ($runningCli.Count -gt 0) {
+        Fail-Script -ExitCode 2 -Code 'CLI_SHIM_RUNNING' -Message 'Target ag-cli.exe is currently running; close it before deploying.'
+    }
+}
+if ((Test-Path -LiteralPath $TargetExe -PathType Leaf) -or ($hasBuiltAgCli -and (Test-Path -LiteralPath $TargetAgCli -PathType Leaf))) {
     New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
-    $priorExeSha = Get-FileHashHex -FilePath $TargetExe
-    Copy-Item -LiteralPath $TargetExe -Destination (Join-Path -Path $backupDir -ChildPath 'Antigravity-Control.exe') -Force
+    $backedUpFiles = @()
+    if (Test-Path -LiteralPath $TargetExe -PathType Leaf) {
+        $priorExeSha = Get-FileHashHex -FilePath $TargetExe
+        Copy-Item -LiteralPath $TargetExe -Destination (Join-Path -Path $backupDir -ChildPath 'Antigravity-Control.exe') -Force
+        $backedUpFiles += [ordered]@{ file = 'Antigravity-Control.exe'; sha256 = $priorExeSha }
+    }
+    if ($hasBuiltAgCli -and (Test-Path -LiteralPath $TargetAgCli -PathType Leaf)) {
+        $priorAgCliSha = Get-FileHashHex -FilePath $TargetAgCli
+        Copy-Item -LiteralPath $TargetAgCli -Destination (Join-Path -Path $backupDir -ChildPath 'ag-cli.exe') -Force
+        $backedUpFiles += [ordered]@{ file = 'ag-cli.exe'; sha256 = $priorAgCliSha }
+    }
     $backupManifest = [ordered]@{
         schema_version = 1
         backed_up_utc  = $timestamp
-        file           = 'Antigravity-Control.exe'
-        sha256         = $priorExeSha
+        files          = $backedUpFiles
     }
     [System.IO.File]::WriteAllText((Join-Path -Path $backupDir -ChildPath 'manifest.sha256.json'), ($backupManifest | ConvertTo-Json -Depth 4), $Utf8NoBom)
 }
 
 $deployedFiles = New-Object System.Collections.Generic.List[object]
 $exeSwapped = $false
+$agCliSwapped = $false
+$newAgCliSha = $null
 try {
-    Deploy-DirectoryTree -SourceDir (Join-Path -Path $RepoRoot -ChildPath 'script') -DestDir (Join-Path -Path $ResolvedTargetRoot -ChildPath 'script') -RelPrefix 'script' -ManifestList $deployedFiles
-    Deploy-DirectoryTree -SourceDir (Join-Path -Path $RepoRoot -ChildPath 'templates') -DestDir (Join-Path -Path $ResolvedTargetRoot -ChildPath 'templates') -RelPrefix 'templates' -ManifestList $deployedFiles
+    Deploy-DirectoryTree -SourceDir (Join-Path -Path $RepoRoot -ChildPath 'script') -DestDir (Join-Path -Path $ResolvedTargetRoot -ChildPath 'script') -RelPrefix 'script' -BaseRoot $ResolvedTargetRoot -ManifestList $deployedFiles
+    Deploy-DirectoryTree -SourceDir (Join-Path -Path $RepoRoot -ChildPath 'templates') -DestDir (Join-Path -Path $ResolvedTargetRoot -ChildPath 'templates') -RelPrefix 'templates' -BaseRoot $ResolvedTargetRoot -ManifestList $deployedFiles
 
-    $newExeSha = Copy-FileAtomicVerified -SourcePath $builtExe -DestinationPath $TargetExe
+    $newExeSha = Copy-FileAtomicVerified -SourcePath $builtExe -DestinationPath $TargetExe -BaseRoot $ResolvedTargetRoot
     $exeSwapped = $true
     $deployedFiles.Add([ordered]@{
         path   = 'Antigravity-Control.exe'
         sha256 = $newExeSha
         bytes  = [int64](Get-Item -LiteralPath $TargetExe).Length
     })
+    if ($hasBuiltAgCli) {
+        $newAgCliSha = Copy-FileAtomicVerified -SourcePath $builtAgCli -DestinationPath $TargetAgCli -BaseRoot $ResolvedTargetRoot
+        $agCliSwapped = $true
+        $deployedFiles.Add([ordered]@{
+            path   = 'ag-cli.exe'
+            sha256 = $newAgCliSha
+            bytes  = [int64](Get-Item -LiteralPath $TargetAgCli).Length
+        })
+    }
 }
 catch {
     $deployErr = $_.Exception.Message
@@ -225,10 +330,21 @@ catch {
         $backupExe = Join-Path -Path $backupDir -ChildPath 'Antigravity-Control.exe'
         if (Test-Path -LiteralPath $backupExe -PathType Leaf) {
             try {
-                Copy-FileAtomicVerified -SourcePath $backupExe -DestinationPath $TargetExe | Out-Null
+                Copy-FileAtomicVerified -SourcePath $backupExe -DestinationPath $TargetExe -BaseRoot $ResolvedTargetRoot | Out-Null
             }
             catch {
                 Write-Diag ("Rollback warning restoring prior executable: {0}" -f $_.Exception.Message)
+            }
+        }
+    }
+    if ($agCliSwapped -and $null -ne $priorAgCliSha) {
+        $backupCli = Join-Path -Path $backupDir -ChildPath 'ag-cli.exe'
+        if (Test-Path -LiteralPath $backupCli -PathType Leaf) {
+            try {
+                Copy-FileAtomicVerified -SourcePath $backupCli -DestinationPath $TargetAgCli -BaseRoot $ResolvedTargetRoot | Out-Null
+            }
+            catch {
+                Write-Diag ("Rollback warning restoring prior ag-cli.exe: {0}" -f $_.Exception.Message)
             }
         }
     }
@@ -242,7 +358,9 @@ $result = [ordered]@{
     no_bundled_fonts = [bool]$NoBundledFonts
     exe_sha256       = $newExeSha
     prior_exe_sha256 = $priorExeSha
-    backup_dir       = if ($null -ne $priorExeSha) { $backupDir } else { $null }
+    ag_cli_sha256    = $newAgCliSha
+    prior_ag_cli_sha256 = $priorAgCliSha
+    backup_dir       = if ($null -ne $priorExeSha -or $null -ne $priorAgCliSha) { $backupDir } else { $null }
     deployed_count   = $deployedFiles.Count
 }
 [Console]::Out.WriteLine(($result | ConvertTo-Json -Depth 6))

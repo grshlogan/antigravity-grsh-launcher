@@ -818,3 +818,134 @@ fn check_app_update_action_enforces_proxy_only_without_proxy() {
     assert!(!resp.ok);
     assert_eq!(resp.error.unwrap().code, "UPDATE_PROXY_REQUIRED");
 }
+
+#[test]
+fn b06_pure_cli_mode_requires_only_mihomo_and_cli_and_blocks_start_app() {
+    let dir = init_project();
+    for (k, v) in [
+        ("modules.app", json!(false)),
+        ("modules.langpack", json!(false)),
+    ] {
+        let next = editing_document(dir.path(), k, &v).unwrap();
+        fs::write(dir.path().join("config.toml"), next).unwrap();
+    }
+    let mihomo = dir.path().join("runtime/bin/mihomo.exe");
+    let cli = dir.path().join("runtime/cli/agy.exe");
+    fs::create_dir_all(mihomo.parent().unwrap()).unwrap();
+    fs::create_dir_all(cli.parent().unwrap()).unwrap();
+    fs::write(&mihomo, b"mihomo").unwrap();
+    fs::write(&cli, b"agy").unwrap();
+
+    let comps = execute_action(dir.path(), "GetRuntimeComponents", json!({}));
+    assert!(comps.ok, "{:?}", comps.error);
+    let data = comps.data.unwrap();
+    assert_eq!(data["ready_for_launch"], true, "{data}");
+    assert_eq!(data["missing_required"], json!([]));
+
+    let status = execute_action(dir.path(), "Status", json!({}));
+    assert!(status.ok, "{:?}", status.error);
+    let st = status.status.unwrap();
+    assert_eq!(st["app_module_enabled"], false);
+    assert_eq!(st["cli_ready"], true);
+
+    let validated = execute_action(dir.path(), "ValidateSettings", json!({}));
+    assert!(
+        validated.ok,
+        "pure CLI ValidateSettings must pass without app: {:?}",
+        validated.error
+    );
+
+    let start_app = execute_action(dir.path(), "StartApp", json!({}));
+    assert!(!start_app.ok);
+    assert_eq!(start_app.error.unwrap().code, "MODULE_DISABLED");
+}
+
+#[test]
+fn r02_n03_n07_n08_lfh_mismatch_import_only_wording_and_unbracketed_ipv6() {
+    // R02-N03: LFH/CD filename mismatch must fail closed with ARCHIVE_UNSAFE.
+    let dir = tempfile::tempdir().unwrap();
+    let lfh_name = b"harmless.txt";
+    let cd_name = b"evil_mismatch.txt";
+    let data = b"ok";
+    let crc = crc32(data);
+    let mut zip = Vec::new();
+    zip.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
+    zip.extend_from_slice(&20_u16.to_le_bytes());
+    zip.extend_from_slice(&0_u16.to_le_bytes());
+    zip.extend_from_slice(&0_u16.to_le_bytes());
+    zip.extend_from_slice(&0_u16.to_le_bytes());
+    zip.extend_from_slice(&0_u16.to_le_bytes());
+    zip.extend_from_slice(&crc.to_le_bytes());
+    zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    zip.extend_from_slice(&(lfh_name.len() as u16).to_le_bytes());
+    zip.extend_from_slice(&0_u16.to_le_bytes());
+    zip.extend_from_slice(lfh_name);
+    zip.extend_from_slice(data);
+    let cd_offset = zip.len() as u32;
+    let mut cd = Vec::new();
+    cd.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
+    cd.extend_from_slice(&((3_u16 << 8) | 20).to_le_bytes());
+    cd.extend_from_slice(&20_u16.to_le_bytes());
+    cd.extend_from_slice(&0_u16.to_le_bytes());
+    cd.extend_from_slice(&0_u16.to_le_bytes());
+    cd.extend_from_slice(&0_u16.to_le_bytes());
+    cd.extend_from_slice(&0_u16.to_le_bytes());
+    cd.extend_from_slice(&crc.to_le_bytes());
+    cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    cd.extend_from_slice(&(cd_name.len() as u16).to_le_bytes());
+    cd.extend_from_slice(&0_u16.to_le_bytes());
+    cd.extend_from_slice(&0_u16.to_le_bytes());
+    cd.extend_from_slice(&0_u16.to_le_bytes());
+    cd.extend_from_slice(&0_u16.to_le_bytes());
+    cd.extend_from_slice(&(0o100644_u32 << 16).to_le_bytes());
+    cd.extend_from_slice(&0_u32.to_le_bytes());
+    cd.extend_from_slice(cd_name);
+    let cd_size = cd.len() as u32;
+    zip.extend_from_slice(&cd);
+    zip.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
+    zip.extend_from_slice(&0_u16.to_le_bytes());
+    zip.extend_from_slice(&0_u16.to_le_bytes());
+    zip.extend_from_slice(&1_u16.to_le_bytes());
+    zip.extend_from_slice(&1_u16.to_le_bytes());
+    zip.extend_from_slice(&cd_size.to_le_bytes());
+    zip.extend_from_slice(&cd_offset.to_le_bytes());
+    zip.extend_from_slice(&0_u16.to_le_bytes());
+    let bad_zip = dir.path().join("lfh-mismatch.zip");
+    fs::write(&bad_zip, zip).unwrap();
+    assert_eq!(
+        prevalidate_zip(&bad_zip).unwrap_err().code,
+        "ARCHIVE_UNSAFE"
+    );
+
+    // R02-N07: open-source import-only component (langpack) must NOT say "闭源专有软件".
+    let proj = init_project();
+    let r_lp = execute_action(
+        proj.path(),
+        "InstallRuntimeComponent",
+        json!({"id": "langpack"}),
+    );
+    assert!(!r_lp.ok);
+    let lp_err = r_lp.error.unwrap();
+    assert_eq!(lp_err.code, "BOOTSTRAP_IMPORT_ONLY");
+    assert!(
+        !lp_err.message.contains("专有许可程序"),
+        "unexpected wording: {}",
+        lp_err.message
+    );
+    let r_app = execute_action(proj.path(), "InstallRuntimeComponent", json!({"id": "app"}));
+    assert!(!r_app.ok);
+    let app_err = r_app.error.unwrap();
+    assert_eq!(app_err.code, "BOOTSTRAP_IMPORT_ONLY");
+    assert!(
+        app_err.message.contains("专有许可程序"),
+        "expected proprietary wording: {}",
+        app_err.message
+    );
+
+    // R02-N08: unbracketed IPv6 colons must be rejected by valid_proxy_url.
+    assert!(!ag_settings::valid_proxy_url("socks5://::1"));
+    assert!(!ag_settings::valid_proxy_url("http://2001:db8::1:8080"));
+    assert!(ag_settings::valid_proxy_url("socks5://[::1]:7991"));
+}

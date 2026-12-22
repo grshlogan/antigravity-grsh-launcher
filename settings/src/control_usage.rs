@@ -17,9 +17,10 @@ use crate::{
         UsageSoloWindow, acquire_usage_ledger_lock, append_cli_quota_snapshot_with_folding,
         build_usage_ledger_with_context, detect_current_fingerprint_for_dir,
         effective_app_state_dir_override, load_account_stats_sidecar, load_auto_probe_status,
-        load_ledger_file, merge_account_stats_sidecar, parse_iso_ms,
-        remove_account_from_stats_sidecar, same_reset_cycle, save_auto_probe_status,
-        save_ledger_file, usage_accounts_document, usage_pricing_document,
+        load_ledger_file, local_timezone_offset_minutes, merge_account_stats_sidecar,
+        parse_flexible_datetime_ms, parse_iso_ms, remove_account_from_stats_sidecar,
+        same_reset_cycle, save_auto_probe_status, save_ledger_file, usage_accounts_document,
+        usage_pricing_document,
     },
     win32,
 };
@@ -49,7 +50,6 @@ const QUOTA_CANARY_CACHE_FILENAME: &str = "quota-canary-cache.json";
 const QUOTA_CANARY_CACHE_TTL_MS: u64 = 6 * 3_600_000;
 const QUOTA_CANARY_CACHE_LIMIT_BYTES: u64 = 8 * 1024;
 const SOLO_WINDOW_MIN_DURATION_MS: u64 = 10 * 60_000;
-const SOLO_WINDOW_MAX_DURATION_MS: u64 = 24 * 3_600_000;
 const AUTO_PROBE_MAX_BACKOFF_MIN: u64 = 30;
 
 static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -76,7 +76,15 @@ pub(crate) struct SetUsageSoloWindowQuery {
     #[serde(default)]
     pub start_ms: Option<u64>,
     #[serde(default)]
+    pub start_iso: Option<String>,
+    #[serde(default)]
+    pub start_mode: Option<String>,
+    #[serde(default)]
     pub end_ms: Option<u64>,
+    #[serde(default)]
+    pub end_iso: Option<String>,
+    #[serde(default)]
+    pub unbounded: Option<bool>,
     #[serde(default)]
     pub note: Option<String>,
 }
@@ -189,6 +197,140 @@ fn next_snapshot_id(now_ms: u64) -> String {
 fn next_solo_window_id(now_ms: u64) -> String {
     let seq = SOLO_WINDOW_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("sw-{now_ms}-{seq}")
+}
+
+/// Detects unauthenticated `agy.exe` responses in memory without persisting or logging raw output.
+pub(crate) fn is_cli_not_signed_in_output(stdout: &[u8], stderr: &[u8]) -> bool {
+    const SIGNALS: &[&str] = &[
+        "please sign in",
+        "not signed in",
+        "not logged in",
+        "you are not logged into antigravity",
+        "run 'agy.exe login'",
+        "run \"agy.exe login\"",
+        "run agy.exe login",
+        "run 'agy login'",
+        "run agy login",
+        "authentication required",
+        "login required",
+    ];
+    for buf in [stderr, stdout] {
+        let lower = String::from_utf8_lossy(buf).to_ascii_lowercase();
+        if SIGNALS.iter().any(|sig| lower.contains(sig)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_solo_note(raw: Option<String>) -> Result<String> {
+    let note = raw.unwrap_or_default().trim().to_owned();
+    if note.chars().count() > 120
+        || note.chars().any(char::is_control)
+        || note_contains_sensitive_token(&note)
+    {
+        return Err(ConfigError::new(
+            "CONFIG_INVALID",
+            "note",
+            "独享时段备注不能超过 120 个字符，且不得包含控制字符、邮箱或凭据。",
+        ));
+    }
+    Ok(note)
+}
+
+fn resolve_optional_timestamp_ms(
+    ms: Option<u64>,
+    iso: Option<&str>,
+    field_ms: &str,
+    field_iso: &str,
+    local_offset_min: i32,
+) -> Result<Option<u64>> {
+    let iso_trimmed = iso.map(str::trim).filter(|s| !s.is_empty());
+    match (ms, iso_trimmed) {
+        (Some(_), Some(_)) => Err(ConfigError::new(
+            "INPUT_JSON",
+            field_iso,
+            "不能同时传入毫秒时间戳与日期时间字符串。",
+        )),
+        (Some(v), None) => Ok(Some(v)),
+        (None, Some(text)) => {
+            let parsed = parse_flexible_datetime_ms(text, local_offset_min).ok_or_else(|| {
+                ConfigError::new(
+                    "CONFIG_INVALID",
+                    field_iso,
+                    "日期时间格式无效，支持 ISO-8601/RFC 3339 或常见本地时间（如 2026-12-22 01:00）。",
+                )
+            })?;
+            Ok(Some(parsed))
+        }
+        (None, None) => {
+            if iso.is_some() {
+                Err(ConfigError::new(
+                    "CONFIG_INVALID",
+                    field_iso,
+                    "日期时间字符串不能为空。",
+                ))
+            } else {
+                let _ = field_ms;
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn resolve_account_fingerprint_anchor(ledger: &UsageLedgerFile, account_id: &str) -> Option<u64> {
+    if let Some(&anchor) = ledger.account_fingerprint_anchors.get(account_id) {
+        return Some(anchor);
+    }
+    ledger
+        .quota_snapshots
+        .iter()
+        .filter(|s| s.account_id == account_id)
+        .map(|s| s.recorded_at_ms)
+        .min()
+}
+
+fn solo_intervals_overlap(
+    a_start: u64,
+    a_end: Option<u64>,
+    b_start: u64,
+    b_end: Option<u64>,
+) -> bool {
+    let ae = a_end.unwrap_or(u64::MAX);
+    let be = b_end.unwrap_or(u64::MAX);
+    a_start < be && b_start < ae
+}
+
+fn check_solo_window_overlap(
+    ledger: &UsageLedgerFile,
+    account_id: &str,
+    ignore_id: Option<&str>,
+    start_ms: u64,
+    end_ms: Option<u64>,
+) -> Result<()> {
+    for existing in &ledger.solo_windows {
+        if existing.account_id != account_id {
+            continue;
+        }
+        if ignore_id.is_some_and(|id| existing.id == id) {
+            continue;
+        }
+        if end_ms.is_none() && existing.end_ms.is_none() {
+            return Err(ConfigError::new(
+                "USAGE_SOLO_WINDOW_OVERLAP",
+                "unbounded",
+                "该账号已存在一条未结束的持续独享时段，请先结束当前独享时段再开启新时段。",
+            ));
+        }
+        if solo_intervals_overlap(start_ms, end_ms, existing.start_ms, existing.end_ms) {
+            return Err(ConfigError::new(
+                "USAGE_SOLO_WINDOW_OVERLAP",
+                "start_ms",
+                "该账号的独享时段与已有时段重叠，请调整起止时间或先结束重叠时段。",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn note_contains_sensitive_token(note: &str) -> bool {
@@ -1274,6 +1416,15 @@ impl Context {
                 "自动识别指纹须为空或 16 位小写十六进制 SHA-256 前缀。",
             ));
         }
+        if let Some(pool_usd) = account.manual_weekly_pool_usd
+            && (!pool_usd.is_finite() || pool_usd <= 0.0 || pool_usd > 1_000_000.0)
+        {
+            return Err(ConfigError::new(
+                "CONFIG_INVALID",
+                "account.manual_weekly_pool_usd",
+                "共享等效周池参考金额须为大于 0 且不超过 1000000 的有限数值。",
+            ));
+        }
         if !account.auto_match_fingerprint.is_empty()
             && self.effective.usage.accounts.iter().any(|a| {
                 a.id != account.id && a.auto_match_fingerprint == account.auto_match_fingerprint
@@ -1662,6 +1813,19 @@ impl Context {
         let prev = ledger.unclaimed_fingerprints.len();
         ledger.unclaimed_fingerprints.retain(|u| u.fp_hash != fp);
         if ledger.unclaimed_fingerprints.len() != prev {
+            updated = true;
+        }
+        if !ledger.account_fingerprint_anchors.contains_key(account_id) {
+            let earliest_snap = ledger
+                .quota_snapshots
+                .iter()
+                .filter(|s| s.account_id == account_id)
+                .map(|s| s.recorded_at_ms)
+                .min();
+            ledger.account_fingerprint_anchors.insert(
+                account_id.to_owned(),
+                earliest_snap.unwrap_or_else(io::now_ms),
+            );
             updated = true;
         }
         if updated {
@@ -2174,6 +2338,7 @@ impl Context {
         let _ledger_lock =
             acquire_usage_ledger_lock(&self.root, &state_dir, LEDGER_LOCK_TIMEOUT_MS)?;
         let mut ledger = load_ledger_file(&self.root, &ledger_path)?;
+        let local_offset = local_timezone_offset_minutes();
 
         match query.op.as_str() {
             "add" => {
@@ -2205,54 +2370,322 @@ impl Context {
                         "指定的本地账号档案不存在。",
                     ));
                 }
-                let start_ms = query.start_ms.ok_or_else(|| {
-                    ConfigError::new("CONFIG_INVALID", "start_ms", "缺少独享时段开始时间。")
-                })?;
-                let end_ms = query.end_ms.ok_or_else(|| {
-                    ConfigError::new("CONFIG_INVALID", "end_ms", "缺少独享时段结束时间。")
-                })?;
-                if start_ms >= end_ms {
-                    return Err(ConfigError::new(
-                        "CONFIG_INVALID",
+                let start_mode = query
+                    .start_mode
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("exact");
+                let start_ms = match start_mode {
+                    "fingerprint_zero" => {
+                        if query.start_ms.is_some() || query.start_iso.is_some() {
+                            return Err(ConfigError::new(
+                                "INPUT_JSON",
+                                "start_mode",
+                                "使用 fingerprint_zero 时不应同时指定 start_ms 或 start_iso。",
+                            ));
+                        }
+                        resolve_account_fingerprint_anchor(&ledger, account_id).ok_or_else(|| {
+                            ConfigError::new(
+                                "USAGE_ANCHOR_UNAVAILABLE",
+                                "start_mode",
+                                "该账号尚无指纹或账本时间锚点，请先绑定指纹或指定具体开始时间。",
+                            )
+                        })?
+                    }
+                    "exact" => resolve_optional_timestamp_ms(
+                        query.start_ms,
+                        query.start_iso.as_deref(),
+                        "start_ms",
+                        "start_iso",
+                        local_offset,
+                    )?
+                    .ok_or_else(|| {
+                        ConfigError::new("CONFIG_INVALID", "start_ms", "缺少独享时段开始时间。")
+                    })?,
+                    _ => {
+                        return Err(ConfigError::new(
+                            "CONFIG_INVALID",
+                            "start_mode",
+                            "start_mode 仅支持 exact 或 fingerprint_zero。",
+                        ));
+                    }
+                };
+                let end_ms = if query.unbounded == Some(true) {
+                    if query.end_ms.is_some() || query.end_iso.is_some() {
+                        return Err(ConfigError::new(
+                            "INPUT_JSON",
+                            "unbounded",
+                            "持续独享 (unbounded=true) 不应同时传入 end_ms 或 end_iso。",
+                        ));
+                    }
+                    None
+                } else {
+                    let resolved = resolve_optional_timestamp_ms(
+                        query.end_ms,
+                        query.end_iso.as_deref(),
                         "end_ms",
-                        "独享时段开始时间必须早于结束时间。",
-                    ));
-                }
-                let duration_ms = end_ms - start_ms;
-                if !(SOLO_WINDOW_MIN_DURATION_MS..=SOLO_WINDOW_MAX_DURATION_MS)
-                    .contains(&duration_ms)
-                {
-                    return Err(ConfigError::new(
-                        "CONFIG_INVALID",
-                        "end_ms",
-                        "独享时段长度须在 10 分钟至 24 小时之间。",
-                    ));
-                }
-                let note = query.note.unwrap_or_default().trim().to_owned();
-                if note.chars().count() > 120
-                    || note.chars().any(char::is_control)
-                    || note_contains_sensitive_token(&note)
-                {
-                    return Err(ConfigError::new(
-                        "CONFIG_INVALID",
-                        "note",
-                        "独享时段备注不能超过 120 个字符，且不得包含控制字符、邮箱或凭据。",
-                    ));
-                }
+                        "end_iso",
+                        local_offset,
+                    )?
+                    .ok_or_else(|| {
+                        ConfigError::new(
+                            "CONFIG_INVALID",
+                            "end_ms",
+                            "缺少独享时段结束时间（或设置 unbounded=true 开启持续独享）。",
+                        )
+                    })?;
+                    if start_ms >= resolved {
+                        return Err(ConfigError::new(
+                            "CONFIG_INVALID",
+                            "end_ms",
+                            "独享时段开始时间必须早于结束时间。",
+                        ));
+                    }
+                    if resolved - start_ms < SOLO_WINDOW_MIN_DURATION_MS {
+                        return Err(ConfigError::new(
+                            "CONFIG_INVALID",
+                            "end_ms",
+                            "有限独享时段长度须至少为 10 分钟。",
+                        ));
+                    }
+                    Some(resolved)
+                };
+                check_solo_window_overlap(&ledger, account_id, None, start_ms, end_ms)?;
+                let note = validate_solo_note(query.note)?;
                 let now_ms = io::now_ms();
                 ledger.solo_windows.push(UsageSoloWindow {
                     id: next_solo_window_id(now_ms),
                     account_id: account_id.to_owned(),
                     start_ms,
+                    start_mode: start_mode.to_owned(),
                     end_ms,
                     note,
                     created_at_ms: now_ms,
                 });
             }
+            "update" => {
+                let window_id = query
+                    .id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ConfigError::new("CONFIG_INVALID", "id", "缺少待更新的独享时段 ID。")
+                    })?;
+                let Some(existing_idx) = ledger.solo_windows.iter().position(|w| w.id == window_id)
+                else {
+                    return Err(ConfigError::new(
+                        "USAGE_SOLO_WINDOW_NOT_FOUND",
+                        "id",
+                        "指定的独享时段不存在。",
+                    ));
+                };
+                let existing = ledger.solo_windows[existing_idx].clone();
+                if let Some(ref req_acc) = query.account_id
+                    && req_acc.trim() != existing.account_id
+                {
+                    return Err(ConfigError::new(
+                        "CONFIG_INVALID",
+                        "account_id",
+                        "独享时段 strictly 归属原账号，不允许跨账号转移。",
+                    ));
+                }
+                let next_start_mode = query
+                    .start_mode
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(if query.start_ms.is_some() || query.start_iso.is_some() {
+                        "exact"
+                    } else {
+                        existing.start_mode.as_str()
+                    });
+                let next_start_ms = match next_start_mode {
+                    "fingerprint_zero" => {
+                        if query.start_ms.is_some() || query.start_iso.is_some() {
+                            return Err(ConfigError::new(
+                                "INPUT_JSON",
+                                "start_mode",
+                                "使用 fingerprint_zero 时不应同时指定 start_ms 或 start_iso。",
+                            ));
+                        }
+                        if query.start_mode.is_some() {
+                            resolve_account_fingerprint_anchor(&ledger, &existing.account_id)
+                                .ok_or_else(|| {
+                                    ConfigError::new(
+                                        "USAGE_ANCHOR_UNAVAILABLE",
+                                        "start_mode",
+                                        "该账号尚无指纹或账本时间锚点。",
+                                    )
+                                })?
+                        } else {
+                            existing.start_ms
+                        }
+                    }
+                    "exact" => resolve_optional_timestamp_ms(
+                        query.start_ms,
+                        query.start_iso.as_deref(),
+                        "start_ms",
+                        "start_iso",
+                        local_offset,
+                    )?
+                    .unwrap_or(existing.start_ms),
+                    _ => {
+                        return Err(ConfigError::new(
+                            "CONFIG_INVALID",
+                            "start_mode",
+                            "start_mode 仅支持 exact 或 fingerprint_zero。",
+                        ));
+                    }
+                };
+                let next_end_ms = if query.unbounded == Some(true) {
+                    if query.end_ms.is_some() || query.end_iso.is_some() {
+                        return Err(ConfigError::new(
+                            "INPUT_JSON",
+                            "unbounded",
+                            "持续独享 (unbounded=true) 不应同时传入 end_ms 或 end_iso。",
+                        ));
+                    }
+                    None
+                } else if query.end_ms.is_some() || query.end_iso.is_some() {
+                    resolve_optional_timestamp_ms(
+                        query.end_ms,
+                        query.end_iso.as_deref(),
+                        "end_ms",
+                        "end_iso",
+                        local_offset,
+                    )?
+                } else if query.unbounded == Some(false) && existing.end_ms.is_none() {
+                    return Err(ConfigError::new(
+                        "CONFIG_INVALID",
+                        "end_ms",
+                        "取消持续独享时必须提供结束时间。",
+                    ));
+                } else {
+                    existing.end_ms
+                };
+                if let Some(end_ms) = next_end_ms {
+                    if next_start_ms >= end_ms {
+                        return Err(ConfigError::new(
+                            "CONFIG_INVALID",
+                            "end_ms",
+                            "独享时段开始时间必须早于结束时间。",
+                        ));
+                    }
+                    if end_ms - next_start_ms < SOLO_WINDOW_MIN_DURATION_MS {
+                        return Err(ConfigError::new(
+                            "CONFIG_INVALID",
+                            "end_ms",
+                            "有限独享时段长度须至少为 10 分钟。",
+                        ));
+                    }
+                }
+                check_solo_window_overlap(
+                    &ledger,
+                    &existing.account_id,
+                    Some(&existing.id),
+                    next_start_ms,
+                    next_end_ms,
+                )?;
+                let next_note = if query.note.is_some() {
+                    validate_solo_note(query.note)?
+                } else {
+                    existing.note
+                };
+                let target = &mut ledger.solo_windows[existing_idx];
+                target.start_ms = next_start_ms;
+                target.start_mode = next_start_mode.to_owned();
+                target.end_ms = next_end_ms;
+                target.note = next_note;
+            }
+            "close_active" => {
+                if query.start_ms.is_some()
+                    || query.start_iso.is_some()
+                    || query.start_mode.is_some()
+                    || query.unbounded.is_some()
+                {
+                    return Err(ConfigError::new(
+                        "INPUT_JSON",
+                        "op",
+                        "结束持续独享仅接受 account_id（或 id）、可选 end_ms/end_iso 与 note。",
+                    ));
+                }
+                let account_id = query
+                    .account_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ConfigError::new("CONFIG_INVALID", "account_id", "缺少目标账号 ID。")
+                    })?;
+                if !self
+                    .effective
+                    .usage
+                    .accounts
+                    .iter()
+                    .any(|a| a.id == account_id)
+                {
+                    return Err(ConfigError::new(
+                        "USAGE_ACCOUNT_NOT_FOUND",
+                        "account_id",
+                        "指定的本地账号档案不存在。",
+                    ));
+                }
+                let target_id = query.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                let Some(idx) = ledger.solo_windows.iter().position(|w| {
+                    w.account_id == account_id
+                        && w.end_ms.is_none()
+                        && target_id.is_none_or(|id| w.id == id)
+                }) else {
+                    return Err(ConfigError::new(
+                        "USAGE_SOLO_WINDOW_NOT_FOUND",
+                        "account_id",
+                        "该账号当前没有正在进行的持续独享时段。",
+                    ));
+                };
+                let close_ms = resolve_optional_timestamp_ms(
+                    query.end_ms,
+                    query.end_iso.as_deref(),
+                    "end_ms",
+                    "end_iso",
+                    local_offset,
+                )?
+                .unwrap_or_else(io::now_ms);
+                let start_ms = ledger.solo_windows[idx].start_ms;
+                let win_id = ledger.solo_windows[idx].id.clone();
+                if close_ms <= start_ms {
+                    return Err(ConfigError::new(
+                        "CONFIG_INVALID",
+                        "end_ms",
+                        "结束时间必须晚于独享时段开始时间。",
+                    ));
+                }
+                check_solo_window_overlap(
+                    &ledger,
+                    account_id,
+                    Some(&win_id),
+                    start_ms,
+                    Some(close_ms),
+                )?;
+                let next_note = if query.note.is_some() {
+                    Some(validate_solo_note(query.note)?)
+                } else {
+                    None
+                };
+                ledger.solo_windows[idx].end_ms = Some(close_ms);
+                if let Some(note) = next_note {
+                    ledger.solo_windows[idx].note = note;
+                }
+            }
             "remove" => {
                 if query.account_id.is_some()
                     || query.start_ms.is_some()
+                    || query.start_iso.is_some()
+                    || query.start_mode.is_some()
                     || query.end_ms.is_some()
+                    || query.end_iso.is_some()
+                    || query.unbounded.is_some()
                     || query.note.is_some()
                 {
                     return Err(ConfigError::new(
@@ -2283,7 +2716,7 @@ impl Context {
                 return Err(ConfigError::new(
                     "CONFIG_INVALID",
                     "op",
-                    "操作类型仅支持 add 或 remove。",
+                    "操作类型仅支持 add、update、close_active 或 remove。",
                 ));
             }
         }
@@ -2340,6 +2773,94 @@ impl Context {
         ))
     }
 
+    fn resolve_cli_exe_path(&self) -> Result<Option<PathBuf>> {
+        let configured = owned_path(&self.root, &self.effective.paths.cli)?;
+        crate::profile::reject_reparse(&self.root, &configured)?;
+        if configured.is_file() {
+            return Ok(Some(configured));
+        }
+        let default_cli = owned_path(&self.root, "runtime/cli/agy.exe")?;
+        let legacy_cli = owned_path(&self.root, "cli/agy.exe")?;
+        if win32::same_path(&configured, &default_cli)
+            && crate::profile::reject_reparse(&self.root, &legacy_cli).is_ok()
+            && legacy_cli.is_file()
+        {
+            Ok(Some(legacy_cli))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn get_cli_integration(&self) -> Result<Value> {
+        let shim_path = owned_path(&self.root, "ag-cli.exe")?;
+        let shim_present =
+            crate::profile::reject_reparse(&self.root, &shim_path).is_ok() && shim_path.is_file();
+        let configured_cli = owned_path(&self.root, &self.effective.paths.cli)?;
+        let resolved_cli = self.resolve_cli_exe_path().ok().flatten();
+        let cli_present = resolved_cli.is_some();
+        let cli_path = resolved_cli.unwrap_or(configured_cli);
+        let portable_enabled = self.effective.portable.enabled;
+        let force_file_token_storage = self.effective.portable.force_file_token_storage;
+        let portable_home = if portable_enabled {
+            self.portable_home_dir().ok().flatten()
+        } else {
+            None
+        };
+        let proxy_running = win32::processes().ok().is_some_and(|processes| {
+            self.recorded(Kind::Core, &processes).is_some_and(|core| {
+                win32::listeners().ok().is_some_and(|rows| {
+                    owned_listener(&rows, self.effective.proxy.app_port, core.pid)
+                })
+            })
+        });
+        let cli_token_file_present = if portable_enabled && force_file_token_storage {
+            portable_home
+                .as_deref()
+                .is_some_and(crate::cli_shim::portable_cli_token_file_present)
+        } else {
+            false
+        };
+        let cli_auth_state = if !cli_present {
+            "unavailable"
+        } else if portable_enabled && force_file_token_storage {
+            if cli_token_file_present {
+                "signed_in"
+            } else {
+                "not_signed_in"
+            }
+        } else {
+            let status = self
+                .usage_state_dir()
+                .ok()
+                .and_then(|dir| load_auto_probe_status(&self.root, &dir));
+            match status {
+                Some(s) if s.last_error_code.as_deref() == Some("QUOTA_CLI_NOT_SIGNED_IN") => {
+                    "not_signed_in"
+                }
+                Some(s) if s.last_success_ms.is_some() => "signed_in",
+                _ => "unknown",
+            }
+        };
+        let shim_str = shim_path.to_string_lossy().into_owned();
+        let login_command = format!("\"{shim_str}\" --ag-no-server login --no-browser");
+        let pebrel_command = format!("\"{shim_str}\"");
+        Ok(json!({
+            "shim_path": shim_str,
+            "shim_present": shim_present,
+            "cli_path": cli_path.to_string_lossy(),
+            "cli_present": cli_present,
+            "portable_enabled": portable_enabled,
+            "portable_home_dir": portable_home.map(|p| p.to_string_lossy().into_owned()),
+            "force_file_token_storage": force_file_token_storage,
+            "app_module_enabled": self.effective.modules.app,
+            "proxy_running": proxy_running,
+            "cli_auth_state": cli_auth_state,
+            "cli_token_file_present": cli_token_file_present,
+            "login_command": login_command,
+            "pebrel_command": pebrel_command,
+        }))
+    }
+
     fn verify_owned_core_and_agy(&self) -> Result<(u32, u64, PathBuf)> {
         let processes = win32::processes()?;
         let core = self.recorded(Kind::Core, &processes).ok_or_else(|| {
@@ -2360,26 +2881,13 @@ impl Context {
                 "主核心回环代理端口未就绪，已拒绝执行 CLI 探测。",
             ));
         }
-        let configured = owned_path(&self.root, &self.effective.paths.cli)?;
-        crate::profile::reject_reparse(&self.root, &configured)?;
-        let agy_exe = if configured.is_file() {
-            configured
-        } else {
-            let default_cli = owned_path(&self.root, "runtime/cli/agy.exe")?;
-            let legacy_cli = owned_path(&self.root, "cli/agy.exe")?;
-            if win32::same_path(&configured, &default_cli)
-                && crate::profile::reject_reparse(&self.root, &legacy_cli).is_ok()
-                && legacy_cli.is_file()
-            {
-                legacy_cli
-            } else {
-                return Err(ConfigError::new(
-                    "QUOTA_CLI_MISSING",
-                    "paths.cli",
-                    "未找到项目内置 agy.exe CLI（runtime/cli/agy.exe 或历史路径 cli/agy.exe）。",
-                ));
-            }
-        };
+        let agy_exe = self.resolve_cli_exe_path()?.ok_or_else(|| {
+            ConfigError::new(
+                "QUOTA_CLI_MISSING",
+                "paths.cli",
+                "未找到项目内置 agy.exe CLI（runtime/cli/agy.exe 或历史路径 cli/agy.exe）。",
+            )
+        })?;
         Ok((core.pid, core.creation_ticks, agy_exe))
     }
 
@@ -2714,6 +3222,18 @@ impl Context {
             let _ = canary_thread.join();
 
             let hit = canary_hit.load(Ordering::Acquire);
+            if !hit
+                && let Ok(ref output) = neg_result
+                && output.exit_code != Some(0)
+                && is_cli_not_signed_in_output(&output.stdout, &output.stderr)
+            {
+                self.remove_canary_cache(&state_dir);
+                return Err(ConfigError::new(
+                    "QUOTA_CLI_NOT_SIGNED_IN",
+                    "usage.quota_auto_cli",
+                    "便携模式下命令行工具 (agy) 尚未登录；桌面端与命令行凭据相互独立，请使用受控代理完成一次 CLI 授权登录。",
+                ));
+            }
             let neg_failed_closed = match &neg_result {
                 Ok(output) => output.exit_code != Some(0),
                 Err(err) if err.code == "PROCESS_TIMEOUT" => true,
@@ -2766,7 +3286,21 @@ impl Context {
             QUOTA_CLI_MAX_STDOUT,
             QUOTA_CLI_MAX_STDERR,
         )?;
-        if output.exit_code != Some(0) || output.stdout_truncated {
+        if output.exit_code != Some(0) {
+            if is_cli_not_signed_in_output(&output.stdout, &output.stderr) {
+                return Err(ConfigError::new(
+                    "QUOTA_CLI_NOT_SIGNED_IN",
+                    "usage.quota_auto_cli",
+                    "便携模式下命令行工具 (agy) 尚未登录；桌面端与命令行凭据相互独立，请使用受控代理完成一次 CLI 授权登录。",
+                ));
+            }
+            return Err(ConfigError::new(
+                "QUOTA_CLI_FAILED",
+                "usage.quota_auto_cli",
+                "受控 CLI 额度探测未返回成功状态。",
+            ));
+        }
+        if output.stdout_truncated {
             return Err(ConfigError::new(
                 "QUOTA_CLI_FAILED",
                 "usage.quota_auto_cli",

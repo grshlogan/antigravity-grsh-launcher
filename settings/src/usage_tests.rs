@@ -109,6 +109,10 @@ fn main() {
                 eprintln!("offline without touching proxy");
                 std::process::exit(1);
             }
+            "not-signed-in" => {
+                eprintln!("You are not logged into Antigravity. Please run 'agy.exe login'.");
+                std::process::exit(1);
+            }
             "compliant-proxy" => {
                 let proxy = env::var("ALL_PROXY")
                     .or_else(|_| env::var("HTTPS_PROXY"))
@@ -388,8 +392,8 @@ fn seed_cli_snapshot(
 }
 
 #[test]
-fn actions_count_is_63_and_readonly_actions_skip_control_lock() {
-    assert_eq!(ACTIONS.len(), 63);
+fn actions_count_is_64_and_readonly_actions_skip_control_lock() {
+    assert_eq!(ACTIONS.len(), 64);
     assert_eq!(ACTIONS[33], "SetHotspotMode");
     assert_eq!(ACTIONS[34], "ResetHotspot");
     assert_eq!(ACTIONS[35], "GetUsageDashboard");
@@ -411,6 +415,7 @@ fn actions_count_is_63_and_readonly_actions_skip_control_lock() {
     assert_eq!(ACTIONS[60], "InstallRuntimeComponent");
     assert_eq!(ACTIONS[61], "ImportRuntimeComponent");
     assert_eq!(ACTIONS[62], "VerifyRuntimeComponents");
+    assert_eq!(ACTIONS[63], "GetCliIntegration");
 
     let (dir, _) = setup_root();
     // Removed manual entry must return ACTION_UNKNOWN even when unlocked.
@@ -566,6 +571,7 @@ fn usage_config_validation_and_credential_rejection() {
         is_family_pool: false,
         share_budget_pct: 100.0,
         auto_match_fingerprint: String::new(),
+        manual_weekly_pool_usd: None,
     });
     assert_eq!(s.validate(root).unwrap_err().field, "usage.accounts");
 
@@ -578,6 +584,7 @@ fn usage_config_validation_and_credential_rejection() {
             is_family_pool: false,
             share_budget_pct: 100.0,
             auto_match_fingerprint: String::new(),
+            manual_weekly_pool_usd: None,
         },
         UsageAccount {
             id: "PRO-A".into(),
@@ -586,6 +593,7 @@ fn usage_config_validation_and_credential_rejection() {
             is_family_pool: false,
             share_budget_pct: 100.0,
             auto_match_fingerprint: String::new(),
+            manual_weekly_pool_usd: None,
         },
     ];
     assert_eq!(s.validate(root).unwrap_err().field, "usage.accounts");
@@ -746,6 +754,7 @@ fn family_share_33_3_ok_warn_over_idle_and_refill_math() {
         is_family_pool: true,
         share_budget_pct: 33.3,
         auto_match_fingerprint: String::new(),
+        manual_weekly_pool_usd: Some(400.0),
     };
     let solo = UsageAccount {
         id: "pro-solo".into(),
@@ -754,6 +763,7 @@ fn family_share_33_3_ok_warn_over_idle_and_refill_math() {
         is_family_pool: false,
         share_budget_pct: 100.0,
         auto_match_fingerprint: String::new(),
+        manual_weekly_pool_usd: None,
     };
 
     let mut file = UsageLedgerFile::default();
@@ -1457,6 +1467,7 @@ fn family_share_prefers_larger_drop_on_equal_timestamps_and_filters_offset_epoch
         is_family_pool: true,
         share_budget_pct: 33.3,
         auto_match_fingerprint: String::new(),
+        manual_weekly_pool_usd: Some(400.0),
     };
     let mut file = UsageLedgerFile::default();
     let t0 = 1_760_000_000_000_u64;
@@ -1982,14 +1993,7 @@ fs.writeFileSync(transcriptPath, entries.map(e => JSON.stringify(e)).join('\n') 
     let sid2 = "22222222-2222-4222-8222-222222222222";
     let t_second = io::now_ms();
     create_session(
-        sid2,
-        t_second - 1_000,
-        None,
-        500_000,
-        100_000,
-        1_000_000,
-        200_000,
-        100_000,
+        sid2, t_second, None, 500_000, 100_000, 1_000_000, 200_000, 100_000,
     );
     let sid2_tokens = 500_000 + 100_000 + 1_000_000 + 200_000 + 100_000;
     let total_tokens = sid1_tokens + sid2_tokens;
@@ -2156,6 +2160,7 @@ fn v11_auto_match_fingerprint_validation_toml_roundtrip_and_credential_rejection
             is_family_pool: false,
             share_budget_pct: 100.0,
             auto_match_fingerprint: bad_fp.into(),
+            manual_weekly_pool_usd: None,
         });
         let err = s.validate(root).unwrap_err();
         assert_eq!(err.code, "CONFIG_INVALID");
@@ -2172,6 +2177,7 @@ fn v11_auto_match_fingerprint_validation_toml_roundtrip_and_credential_rejection
             is_family_pool: false,
             share_budget_pct: 100.0,
             auto_match_fingerprint: "1039fe33936166ce".into(),
+            manual_weekly_pool_usd: None,
         },
         UsageAccount {
             id: "acc-2".into(),
@@ -2180,6 +2186,7 @@ fn v11_auto_match_fingerprint_validation_toml_roundtrip_and_credential_rejection
             is_family_pool: true,
             share_budget_pct: 33.3,
             auto_match_fingerprint: "1039fe33936166ce".into(),
+            manual_weekly_pool_usd: None,
         },
     ];
     let err = s.validate(root).unwrap_err();
@@ -3742,6 +3749,7 @@ fn v12_dual_quota_pools_coexist_and_legacy_compat_prefers_gemini_on_equal_timest
         is_family_pool: true,
         share_budget_pct: 33.3,
         auto_match_fingerprint: String::new(),
+        manual_weekly_pool_usd: None,
     });
 
     let mut file = UsageLedgerFile::default();
@@ -3850,6 +3858,7 @@ fn v12_dual_window_family_share_and_strict_endpoint_alignment() {
         is_family_pool: true,
         share_budget_pct: 33.3,
         auto_match_fingerprint: String::new(),
+        manual_weekly_pool_usd: Some(400.0),
     };
     let mut usage = crate::Usage::default();
     usage.accounts.push(family.clone());
@@ -4393,6 +4402,7 @@ fn v14_set_usage_quota_solo_claimed_and_three_channel_calibration_models() {
                 is_family_pool: true,
                 share_budget_pct: 33.3,
                 auto_match_fingerprint: String::new(),
+                manual_weekly_pool_usd: None,
             },
             UsageAccount {
                 id: "ultra-solo".into(),
@@ -4401,6 +4411,7 @@ fn v14_set_usage_quota_solo_claimed_and_three_channel_calibration_models() {
                 is_family_pool: false,
                 share_budget_pct: 100.0,
                 auto_match_fingerprint: String::new(),
+                manual_weekly_pool_usd: None,
             },
             UsageAccount {
                 id: "pro-solo".into(),
@@ -4409,6 +4420,7 @@ fn v14_set_usage_quota_solo_claimed_and_three_channel_calibration_models() {
                 is_family_pool: false,
                 share_budget_pct: 100.0,
                 auto_match_fingerprint: String::new(),
+                manual_weekly_pool_usd: None,
             },
         ],
         ..Default::default()
@@ -4527,12 +4539,12 @@ fn v14_set_usage_quota_solo_claimed_and_three_channel_calibration_models() {
     assert_eq!(m_builtin.label, "内置默认池容");
     assert_eq!(m_builtin.window, "5h");
     assert_eq!(m_builtin.bucket, "gemini");
-    assert_eq!(m_builtin.pool_capacity_usd_est, 100.0);
+    assert_eq!(m_builtin.pool_capacity_usd_est, 600.0);
     assert_eq!(m_builtin.sample_count, 0);
     assert!(!m_builtin.contamination_warning);
     assert_eq!(m_builtin.pool_used_delta_pct, 20.0);
-    assert_eq!(m_builtin.my_est_pct, 15.0);
-    assert_eq!(m_builtin.others_est_pct, 5.0);
+    assert_eq!(m_builtin.my_est_pct, 2.5);
+    assert_eq!(m_builtin.others_est_pct, 17.5);
     assert_eq!(m_builtin.level, "ok");
     assert_eq!(m_builtin.precision, "estimated");
 
@@ -4606,7 +4618,8 @@ fn v14_set_usage_quota_solo_claimed_and_three_channel_calibration_models() {
 
     let l2 = build_usage_ledger(&usage, &file);
     let fam2 = l2.accounts.iter().find(|a| a.id == "ultra-fam").unwrap();
-    assert_eq!(fam2.family_share_models.len(), 2);
+    // B06 hard invariant: NEVER borrow solo calibration across accounts!
+    assert_eq!(fam2.family_share_models.len(), 1);
     let find_model = |models: &[UsageCalibrationEstimate], fid: &str| {
         models
             .iter()
@@ -4615,15 +4628,14 @@ fn v14_set_usage_quota_solo_claimed_and_three_channel_calibration_models() {
             .unwrap()
     };
     let b2 = find_model(&fam2.family_share_models, "builtin_default");
-    assert_eq!(b2.pool_capacity_usd_est, 100.0);
-    assert_eq!(b2.my_est_pct, 15.0);
-    let s2 = find_model(&fam2.family_share_models, "solo_account_calibrated");
-    assert_eq!(s2.label, "独享账号标定");
-    assert_eq!(s2.pool_capacity_usd_est, 140.0);
-    assert_eq!(s2.sample_count, 3);
-    assert!(!s2.contamination_warning);
-    assert_eq!(s2.my_est_pct, 10.7);
-    assert_eq!(s2.others_est_pct, 9.3);
+    assert_eq!(b2.pool_capacity_usd_est, 600.0);
+    assert_eq!(b2.my_est_pct, 2.5);
+    assert!(
+        fam2.family_share_models
+            .iter()
+            .all(|m| m.formula_id != "solo_account_calibrated"),
+        "cross-account solo calibration must be completely removed"
+    );
 
     // Add 2 clean solo_claimed pairs on ultra-fam (earlier cycles): caps = [100.0, 110.0] -> median = 105.0, clean
     push_snap(
@@ -4674,7 +4686,7 @@ fn v14_set_usage_quota_solo_claimed_and_three_channel_calibration_models() {
 
     let l3 = build_usage_ledger(&usage, &file);
     let fam3 = l3.accounts.iter().find(|a| a.id == "ultra-fam").unwrap();
-    assert_eq!(fam3.family_share_models.len(), 3);
+    assert_eq!(fam3.family_share_models.len(), 2);
     let w3 = find_model(&fam3.family_share_models, "solo_window_calibrated");
     assert_eq!(w3.label, "本号独用窗口标定");
     assert_eq!(w3.sample_count, 2);
@@ -4732,11 +4744,11 @@ fn v14_set_usage_quota_solo_claimed_and_three_channel_calibration_models() {
 
     let l4 = build_usage_ledger(&usage, &file);
     let fam4 = l4.accounts.iter().find(|a| a.id == "ultra-fam").unwrap();
-    assert_eq!(fam4.family_share_models.len(), 3);
+    assert_eq!(fam4.family_share_models.len(), 2);
     let b4 = find_model(&fam4.family_share_models, "builtin_default");
     assert_eq!(
-        b4.pool_capacity_usd_est, 100.0,
-        "builtin_default must never be overwritten"
+        b4.pool_capacity_usd_est, 600.0,
+        "builtin_default must never be overwritten (Ultra $2400/wk -> $600/5h)"
     );
     let w4 = find_model(&fam4.family_share_models, "solo_window_calibrated");
     assert_eq!(w4.sample_count, 4);
@@ -5631,6 +5643,7 @@ fn v15_is_refill_jump_and_small_bounce_preserves_baseline() {
         is_family_pool: true,
         share_budget_pct: 33.3,
         auto_match_fingerprint: String::new(),
+        manual_weekly_pool_usd: None,
     };
     let t0 = 1_760_000_000_000_u64;
     let push = |file: &mut UsageLedgerFile,
@@ -5711,6 +5724,7 @@ fn v15_consecutive_solo_claimed_long_span_merge_and_snr_metadata() {
             is_family_pool: true,
             share_budget_pct: 33.3,
             auto_match_fingerprint: String::new(),
+            manual_weekly_pool_usd: None,
         }],
         ..Default::default()
     };
@@ -6441,6 +6455,7 @@ fn v16_flat_run_snapshot_folding_and_pool_split_baseline_isolation() {
         is_family_pool: true,
         share_budget_pct: 33.3,
         auto_match_fingerprint: String::new(),
+        manual_weekly_pool_usd: Some(400.0),
     };
     let mut mixed = UsageLedgerFile::default();
     for (id, bucket, rem, ts, g_c, p_c) in [
@@ -6511,10 +6526,9 @@ fn v16_set_usage_solo_window_validation_and_cleanup() {
     );
 
     let t0 = 1_760_000_000_000_u64;
-    // Reject <10m, >24h, inverted, sensitive note, unknown field, missing account.
+    // Reject <10m, inverted, sensitive note, unknown field, missing account.
     for bad in [
         json!({"op":"add","account_id":"u1","start_ms":t0,"end_ms":t0 + 599_999}),
-        json!({"op":"add","account_id":"u1","start_ms":t0,"end_ms":t0 + 86_400_001}),
         json!({"op":"add","account_id":"u1","start_ms":t0 + 1000,"end_ms":t0}),
         json!({"op":"add","account_id":"u1","start_ms":t0,"end_ms":t0 + 3_600_000,"note":"alice@example.com"}),
         json!({"op":"add","account_id":"u1","start_ms":t0,"end_ms":t0 + 3_600_000,"note":"Bearer abc123"}),
@@ -6525,6 +6539,30 @@ fn v16_set_usage_solo_window_validation_and_cleanup() {
         let r = execute_action(root, "SetUsageSoloWindow", bad.clone());
         assert!(!r.ok, "expected failure for {bad}");
     }
+
+    // B06: >24h solo windows are now ALLOWED (no 24h cap)!
+    let r_long = execute_action(
+        root,
+        "SetUsageSoloWindow",
+        json!({"op":"add","account_id":"u1","start_ms":t0,"end_ms":t0 + 48 * 3_600_000,"note":"两天独享"}),
+    );
+    assert!(
+        r_long.ok,
+        "48h solo window must be allowed: {:?}",
+        r_long.error
+    );
+    let long_id = r_long.data.unwrap()["solo_windows"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        execute_action(
+            root,
+            "SetUsageSoloWindow",
+            json!({"op":"remove","id":long_id})
+        )
+        .ok
+    );
 
     let r_add = execute_action(
         root,
@@ -6589,6 +6627,7 @@ fn v16_wls_origin_regression_cross_reset_split_outlier_and_5h_derived_weekly() {
             is_family_pool: true,
             share_budget_pct: 33.3,
             auto_match_fingerprint: String::new(),
+            manual_weekly_pool_usd: None,
         }],
         ..Default::default()
     };
@@ -6662,12 +6701,13 @@ fn v16_wls_origin_regression_cross_reset_split_outlier_and_5h_derived_weekly() {
         id: "sw-1".into(),
         account_id: "ultra-fam".into(),
         start_ms: t0,
-        end_ms: t0 + 3_600_000,
+        start_mode: "exact".into(),
+        end_ms: Some(t0 + 3_600_000),
         note: "跨重置独享".into(),
         created_at_ms: t0,
     });
     // Weekly active pair outside sw-1 (NO weekly solo window) -> derives 5h * ratio (4.0 default -> $800)!
-    // Builtin $400 would truncate (120/400 = 30% > 20%), while derived $800 gives my=15.0%!
+    // Builtin Ultra default is now $2400/wk (120/2400 = 5% <= 20%, not truncated).
     push(
         &mut file,
         "w0",
@@ -6711,10 +6751,8 @@ fn v16_wls_origin_regression_cross_reset_split_outlier_and_5h_derived_weekly() {
         .iter()
         .find(|m| m.formula_id == "builtin_default" && m.window == "weekly")
         .unwrap();
-    assert!(
-        m_builtin_wk.truncated_by_pool_cap,
-        "120/400=30% > 20% must flag truncation"
-    );
+    assert_eq!(m_builtin_wk.pool_capacity_usd_est, 2400.0);
+    assert!(!m_builtin_wk.truncated_by_pool_cap);
 
     let m_derived = acc
         .family_share_models
@@ -6831,6 +6869,7 @@ fn b01_portable_probe_env_no_server_and_legacy_cli_fallback() {
         is_family_pool: true,
         share_budget_pct: 50.0,
         auto_match_fingerprint: fp.into(),
+        manual_weekly_pool_usd: None,
     }];
     fs::write(
         root.join("config.toml"),
@@ -6934,4 +6973,453 @@ fn b01_portable_probe_env_no_server_and_legacy_cli_fallback() {
     );
     assert!(!cap["cargo_home"].as_str().unwrap_or_default().is_empty());
     assert!(!cap["rustup_home"].as_str().unwrap_or_default().is_empty());
+}
+
+#[test]
+fn b06_flexible_datetime_parser_matrix() {
+    use crate::parse_flexible_datetime_ms;
+
+    // 2026-12-21T17:00:00Z == 2026-12-22T01:00:00+08:00
+    let expected = parse_flexible_datetime_ms("2026-12-21T17:00:00Z", 0).unwrap();
+    for valid in [
+        "2026-12-21T17:00:00Z",
+        "2026-12-21t17:00:00z",
+        "2026-12-22T01:00:00+08:00",
+        "2026-12-22T01:00:00+0800",
+        "2026-12-22T01:00",
+        "2026-12-22T01:00:00",
+        "2026-12-22 01:00",
+        "2026-12-22 01:00:00",
+        "2026/12/22 01:00",
+        "2026-12-22_01:00",
+        "  2026-12-22 01:00:00.000  ",
+    ] {
+        assert_eq!(
+            parse_flexible_datetime_ms(valid, 480),
+            Some(expected),
+            "valid input failed: {valid}"
+        );
+    }
+    assert_eq!(
+        parse_flexible_datetime_ms("2026-12-22T01:00:00.123456789Z", 0),
+        Some(parse_flexible_datetime_ms("2026-12-22T01:00:00Z", 0).unwrap() + 123)
+    );
+    assert!(parse_flexible_datetime_ms("2024-02-29T00:00:00Z", 0).is_some());
+    for invalid in [
+        "",
+        "not-a-date",
+        "2026-12/22 01:00",     // mixed separators
+        "2026-02-29 01:00",     // non-leap year
+        "2026-12-22T23:59:60Z", // leap second rejected
+        "2026-12-22T01:00:00+25:00",
+        "2026-12-22 01:00 extra",
+        "1969-12-31T23:59:59Z",            // pre-epoch rejected
+        "2026-12-22T01:00:00.Z",           // empty fractional digits
+        "2026-12-22T01:00:00.1234567890Z", // >9 fractional digits
+        "2026-1-2 01:00",                  // non 4-2-2
+        "2026年12月22日 01:00",            // non-ASCII
+    ] {
+        assert_eq!(
+            parse_flexible_datetime_ms(invalid, 480),
+            None,
+            "invalid input accepted: {invalid}"
+        );
+    }
+}
+
+#[test]
+fn b06_cli_not_signed_in_detection_and_get_cli_integration_metadata_only() {
+    assert!(is_cli_not_signed_in_output(
+        b"",
+        b"Error: You are not logged into Antigravity. Please run 'agy.exe login'."
+    ));
+    assert!(is_cli_not_signed_in_output(b"Please sign in first", b""));
+    assert!(!is_cli_not_signed_in_output(b"", b"connection refused"));
+
+    let (dir, _) = setup_root();
+    let root = dir.path();
+    let mut s = Settings::default();
+    s.portable.enabled = true;
+    s.portable.home_dir = "data/antigravity-home".into();
+    s.portable.force_file_token_storage = true;
+    fs::write(
+        root.join("config.toml"),
+        toml::to_string_pretty(&s).unwrap(),
+    )
+    .unwrap();
+
+    // Create dummy agy.exe + ag-cli.exe (no token file yet -> not_signed_in)
+    let cli_exe = root.join("runtime/cli/agy.exe");
+    fs::create_dir_all(cli_exe.parent().unwrap()).unwrap();
+    fs::write(&cli_exe, b"fake-cli").unwrap();
+    fs::write(root.join("ag-cli.exe"), b"fake-shim").unwrap();
+
+    let r1 = execute_action(root, "GetCliIntegration", json!({}));
+    assert!(r1.ok, "{:?}", r1.error);
+    let d1 = r1.data.unwrap();
+    assert_eq!(d1["shim_present"], true);
+    assert_eq!(d1["cli_present"], true);
+    assert_eq!(d1["portable_enabled"], true);
+    assert_eq!(d1["force_file_token_storage"], true);
+    assert_eq!(d1["app_module_enabled"], true);
+    assert_eq!(d1["cli_token_file_present"], false);
+    assert_eq!(d1["cli_auth_state"], "not_signed_in");
+    assert!(
+        d1["login_command"]
+            .as_str()
+            .unwrap()
+            .contains("--ag-no-server login --no-browser")
+    );
+    assert!(
+        d1["pebrel_command"]
+            .as_str()
+            .unwrap()
+            .contains("ag-cli.exe")
+    );
+
+    // Create synthetic non-empty token file metadata fixture (contains sentinel string that must NEVER appear in output)
+    let token_file = root.join("data/antigravity-home/.gemini/antigravity-oauth-token-unified");
+    fs::create_dir_all(token_file.parent().unwrap()).unwrap();
+    fs::write(&token_file, b"DO_NOT_READ_OR_EMIT_THIS_SENTINEL").unwrap();
+    let r2 = execute_action(root, "GetCliIntegration", json!({}));
+    assert!(r2.ok, "{:?}", r2.error);
+    let raw = serde_json::to_string(&r2.data).unwrap();
+    assert!(!raw.contains("DO_NOT_READ_OR_EMIT_THIS_SENTINEL"));
+    assert_eq!(r2.data.unwrap()["cli_auth_state"], "signed_in");
+}
+
+#[test]
+fn b06_per_account_solo_timeline_unbounded_update_close_overlap_and_dual_track() {
+    let (dir, _) = setup_root();
+    let root = dir.path();
+    assert!(
+        execute_action(
+            root,
+            "SaveUsageAccount",
+            json!({
+                "account": {
+                    "id": "acc-a",
+                    "label": "Ultra A",
+                    "tier": "ultra",
+                    "is_family_pool": true,
+                    "share_budget_pct": 50.0
+                }
+            })
+        )
+        .ok
+    );
+    assert!(
+        execute_action(
+            root,
+            "SaveUsageAccount",
+            json!({
+                "account": {
+                    "id": "acc-b",
+                    "label": "Ultra B",
+                    "tier": "ultra",
+                    "is_family_pool": true,
+                    "share_budget_pct": 50.0,
+                    "manual_weekly_pool_usd": 1200.0
+                }
+            })
+        )
+        .ok
+    );
+
+    // Seed earliest snapshot anchor for acc-a
+    let t0 = 1_760_000_000_000_u64;
+    let ledger_path = root.join("data/usage/usage-ledger.json");
+    let mut lf = load_ledger_file(root, &ledger_path).unwrap();
+    lf.account_fingerprint_anchors.insert("acc-a".into(), t0);
+    save_ledger_file(root, &ledger_path, &mut lf).unwrap();
+
+    // Start unbounded solo from fingerprint_zero on acc-a
+    let r_open = execute_action(
+        root,
+        "SetUsageSoloWindow",
+        json!({
+            "op": "add",
+            "account_id": "acc-a",
+            "start_mode": "fingerprint_zero",
+            "unbounded": true,
+            "note": "持续独享"
+        }),
+    );
+    assert!(r_open.ok, "{:?}", r_open.error);
+    let sw_a_id = r_open.data.as_ref().unwrap()["solo_windows"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        r_open.data.as_ref().unwrap()["solo_windows"][0]["start_ms"],
+        t0
+    );
+    assert_eq!(
+        r_open.data.as_ref().unwrap()["solo_windows"][0]["start_mode"],
+        "fingerprint_zero"
+    );
+    assert!(r_open.data.as_ref().unwrap()["solo_windows"][0]["end_ms"].is_null());
+
+    // Second unbounded or overlapping window on SAME account MUST fail with USAGE_SOLO_WINDOW_OVERLAP
+    let r_dup = execute_action(
+        root,
+        "SetUsageSoloWindow",
+        json!({"op":"add","account_id":"acc-a","start_ms":t0 + 600_000,"unbounded":true}),
+    );
+    assert!(!r_dup.ok);
+    assert_eq!(r_dup.error.unwrap().code, "USAGE_SOLO_WINDOW_OVERLAP");
+
+    // Overlapping unbounded window on DIFFERENT account (acc-b) MUST SUCCEED (strictly independent!)
+    let r_b = execute_action(
+        root,
+        "SetUsageSoloWindow",
+        json!({
+            "op": "add",
+            "account_id": "acc-b",
+            "start_iso": "2025-10-09T09:00:00Z",
+            "unbounded": true
+        }),
+    );
+    assert!(
+        r_b.ok,
+        "different account must allow independent timeline: {:?}",
+        r_b.error
+    );
+
+    // Update note on acc-a
+    let r_upd = execute_action(
+        root,
+        "SetUsageSoloWindow",
+        json!({"op":"update","id":sw_a_id,"note":"已更新备注"}),
+    );
+    assert!(r_upd.ok, "{:?}", r_upd.error);
+    assert!(
+        r_upd.data.unwrap()["solo_windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["id"] == sw_a_id && w["note"] == "已更新备注")
+    );
+
+    // Close active solo on acc-a with any positive span (e.g., +60s)
+    let r_close = execute_action(
+        root,
+        "SetUsageSoloWindow",
+        json!({"op":"close_active","account_id":"acc-a","end_ms":t0 + 60_000}),
+    );
+    assert!(r_close.ok, "{:?}", r_close.error);
+    let closed_win = r_close.data.unwrap()["solo_windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == sw_a_id)
+        .cloned()
+        .unwrap();
+    assert_eq!(closed_win["end_ms"], t0 + 60_000);
+
+    // Verify dual-track defaults persisted: acc-a -> $2400, acc-b -> manual $1200
+    let r_ledger = execute_action(root, "GetUsageLedger", json!({}));
+    assert!(r_ledger.ok);
+    let accs = r_ledger.data.unwrap()["accounts"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let acc_a = accs.iter().find(|a| a["id"] == "acc-a").unwrap();
+    let acc_b = accs.iter().find(|a| a["id"] == "acc-b").unwrap();
+    assert!(acc_a.get("manual_weekly_pool_usd").is_none());
+    assert_eq!(acc_a["effective_manual_weekly_pool_usd"], 2400.0);
+    assert_eq!(acc_b["manual_weekly_pool_usd"], 1200.0);
+    assert_eq!(acc_b["effective_manual_weekly_pool_usd"], 1200.0);
+}
+
+#[test]
+fn b06_exact_solo_mode_and_zero_usage_anomaly_alert_excluded_from_wls() {
+    let empty_app_state = tempfile::tempdir().unwrap();
+    let _g = TestAppStateDirGuard::new(empty_app_state.path().to_path_buf());
+    let usage = crate::Usage {
+        accounts: vec![UsageAccount {
+            id: "ultra-solo-live".into(),
+            label: "Ultra Live".into(),
+            tier: "ultra".into(),
+            is_family_pool: true,
+            share_budget_pct: 50.0,
+            auto_match_fingerprint: String::new(),
+            manual_weekly_pool_usd: Some(2000.0),
+        }],
+        ..Default::default()
+    };
+    let mut file = UsageLedgerFile::default();
+    let t0 = 1_760_000_000_000_u64;
+    let c1 = "2026-12-20T20:00:00Z";
+    let push = |f: &mut UsageLedgerFile, id: &str, rem: f64, ts: u64, tokens: u64, cost: f64| {
+        f.quota_snapshots.push(UsageQuotaSnapshot {
+            id: id.into(),
+            account_id: "ultra-solo-live".into(),
+            bucket: "gemini".into(),
+            window: "5h".into(),
+            remaining_pct: rem,
+            reset_time_iso: Some(c1.into()),
+            recorded_at_ms: ts,
+            source: "cli".into(),
+            last_seen_at_ms: None,
+        });
+        f.snapshot_baselines.insert(
+            id.into(),
+            SnapshotBaseline {
+                tokens,
+                cost_usd: cost,
+                gemini_tokens: Some(tokens),
+                gemini_cost_usd: Some(cost),
+                third_party_tokens: Some(0),
+                third_party_cost_usd: Some(0.0),
+            },
+        );
+    };
+    // Clean solo segment: 100% -> 90%, local spent $50 (implies cap = $500 / 5h)
+    push(&mut file, "s0", 100.0, t0, 0, 0.0);
+    push(&mut file, "s1", 90.0, t0 + 600_000, 10_000_000, 50.0);
+    // Anomalous zero-usage drop inside solo: 90% -> 80%, local spent 0 tokens / $0.00!
+    push(&mut file, "s2", 80.0, t0 + 1_200_000, 10_000_000, 50.0);
+    file.solo_windows.push(UsageSoloWindow {
+        id: "sw-open".into(),
+        account_id: "ultra-solo-live".into(),
+        start_ms: t0,
+        start_mode: "exact".into(),
+        end_ms: None,
+        note: "持续独享".into(),
+        created_at_ms: t0,
+    });
+
+    let ledger =
+        crate::build_usage_ledger_with_context_at(&usage, &file, None, None, t0 + 1_800_000);
+    let acc = &ledger.accounts[0];
+    assert!(acc.is_currently_solo);
+    assert_eq!(acc.active_solo_window_id.as_deref(), Some("sw-open"));
+
+    // Anomaly detected and recorded
+    assert_eq!(acc.solo_anomalies.len(), 1);
+    assert_eq!(acc.solo_anomalies[0].quota_drop_pct, 10.0);
+    assert_eq!(acc.solo_anomalies[0].local_tokens, 0);
+
+    // Track A (`manual_reference`) and Track B (`solo_window_calibrated`) both present and separated.
+    // Anomalous segment [s1, s2] MUST be excluded so WLS capacity equals exact $500.0!
+    let m_manual = acc
+        .family_share_models
+        .iter()
+        .find(|m| m.formula_id == "manual_reference" && m.window == "5h")
+        .unwrap();
+    assert_eq!(m_manual.pool_capacity_usd_est, 500.0);
+    let m_solo = acc
+        .family_share_models
+        .iter()
+        .find(|m| m.formula_id == "solo_window_calibrated" && m.window == "5h")
+        .unwrap();
+    assert_eq!(m_solo.pool_capacity_usd_est, 500.0);
+    assert_eq!(m_solo.sample_count, 1);
+
+    // Active solo mode trusts official deduction (exact_solo)
+    let f5 = acc.family_share_5h.as_ref().unwrap();
+    assert_eq!(f5.precision, "exact_solo");
+    assert_eq!(f5.my_est_pct, f5.pool_used_delta_pct);
+    assert_eq!(f5.others_est_pct, 0.0);
+}
+
+#[test]
+fn r02_n01_update_settings_modules_usage_syncs_langpack_runtime_immediately() {
+    let (dir, _) = setup_root();
+    let root = dir.path();
+    let rt_path = root.join("data/state/langpack-runtime.json");
+    fs::create_dir_all(rt_path.parent().unwrap()).unwrap();
+    fs::write(&rt_path, r#"{"settings":{"modules":{"usage":true}}}"#).unwrap();
+    let r = execute_action(
+        root,
+        "UpdateSettings",
+        json!({"key": "modules.usage", "value": false}),
+    );
+    assert!(r.ok, "{:?}", r.error);
+    let rt: Value = serde_json::from_str(&fs::read_to_string(&rt_path).unwrap()).unwrap();
+    assert_eq!(rt["settings"]["modules"]["usage"], false);
+    let gated = execute_action(root, "GetUsageLedger", json!({}));
+    assert!(!gated.ok);
+    assert_eq!(gated.error.unwrap().code, "MODULE_DISABLED");
+}
+
+#[test]
+fn b06_probe_quota_cli_not_signed_in_returns_dedicated_code_without_canary_cache() {
+    let _loopback = crate::control::io::loopback_test_lock();
+    let (dir, _) = setup_root();
+    let root = dir.path();
+
+    let free_ports = (0..2)
+        .map(|_| {
+            let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            l.local_addr().unwrap().port()
+        })
+        .collect::<Vec<_>>();
+
+    let mut s = Settings::default();
+    s.portable.enabled = true;
+    s.portable.home_dir = "data/antigravity-home".into();
+    s.portable.force_file_token_storage = true;
+    s.proxy.firefox_port = free_ports[0];
+    s.proxy.app_port = free_ports[1];
+    s.usage.quota_auto_cli = true;
+    s.usage.accounts = vec![UsageAccount {
+        id: "unauth-cli".into(),
+        label: "Unauth CLI".into(),
+        tier: "ultra".into(),
+        is_family_pool: false,
+        share_budget_pct: 100.0,
+        auto_match_fingerprint: String::new(),
+        manual_weekly_pool_usd: None,
+    }];
+    fs::write(
+        root.join("config.toml"),
+        toml::to_string_pretty(&s).unwrap(),
+    )
+    .unwrap();
+
+    let mihomo_exe = root.join("runtime/bin/mihomo.exe");
+    fs::create_dir_all(mihomo_exe.parent().unwrap()).unwrap();
+    fs::copy(stub_binary(), &mihomo_exe).unwrap();
+    let ready_file = root.join(".mock-core-ready");
+    let stop_file = root.join(".mock-core-stop");
+    let child = win32::spawn_retained(
+        &mihomo_exe,
+        &[
+            "--mock-core".into(),
+            free_ports[1].to_string(),
+            ready_file.to_string_lossy().into_owned(),
+            stop_file.to_string_lossy().into_owned(),
+        ],
+        root,
+        true,
+    )
+    .unwrap();
+    let _guard = MockCoreGuard { child, stop_file };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready_file.exists() {
+        assert!(Instant::now() < deadline, "mock core failed to listen");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let ctx = Context::new(root).unwrap();
+    ctx.write_identity(Kind::Core, &_guard.child.process, json!({}))
+        .unwrap();
+
+    let agy_exe = root.join("runtime/cli/agy.exe");
+    fs::create_dir_all(agy_exe.parent().unwrap()).unwrap();
+    fs::copy(stub_binary(), &agy_exe).unwrap();
+    fs::write(root.join(".test-agy-mode"), b"not-signed-in").unwrap();
+
+    let resp = execute_action(
+        root,
+        "ProbeUsageQuotaCli",
+        json!({"account_id": "unauth-cli"}),
+    );
+    assert!(!resp.ok);
+    assert_eq!(resp.error.unwrap().code, "QUOTA_CLI_NOT_SIGNED_IN");
+    assert!(
+        !root.join("data/usage/quota-canary-cache.json").exists(),
+        "canary cache must NOT be written on unauthenticated early exit"
+    );
 }

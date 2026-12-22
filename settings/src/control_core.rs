@@ -119,6 +119,9 @@ impl Context {
     pub fn verify(&mut self) -> Result<()> {
         self.assert_settings(false)?;
         self.static_route(&self.saved_route()?)?;
+        if !self.effective.modules.app {
+            return Ok(());
+        }
         if self.app_components_ready() {
             check_app(&self.root, &self.effective)?;
         } else {

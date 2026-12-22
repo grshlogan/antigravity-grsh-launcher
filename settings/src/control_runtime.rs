@@ -726,6 +726,12 @@ impl Context {
             "firefox_running_profile":if firefox.is_some(){id.as_ref().and_then(|v|v["profile_id"].as_str()).unwrap_or_default()}else{""},"firefox_running_path":if firefox.is_some(){id.as_ref().and_then(|v|v["profile_path"].as_str()).unwrap_or_default()}else{""},
             "firefox_selected_profile_valid":selected_valid,"firefox_profile_issues":issues,"proxy_ports":ports
         });
+        status["app_module_enabled"] = json!(self.effective.modules.app);
+        status["cli_ready"] = json!(
+            Path::new(&self.effective.paths.cli).is_file()
+                || (self.effective.paths.cli.ends_with("runtime/cli/agy.exe")
+                    && self.root.join("cli/agy.exe").is_file())
+        );
         let active_proxy_profile_id = empty(active.as_ref(), "id");
         let active_proxy_profile_name = self
             .proxy_profile(&active_proxy_profile_id)

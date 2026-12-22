@@ -4879,8 +4879,20 @@ describe('Historical step attribution bugfix (196ccea2)', () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-usage-f07-'));
     const otherCwd = path.join(tmp, 'unrelated-cwd');
     const stateDir = path.join(tmp, 'data', 'usage');
-    fs.mkdirSync(otherCwd, { recursive: true });
+    const projectConvDir = path.join(tmp, 'data', 'antigravity-home', '.gemini', 'antigravity', 'conversations');
+    const decoyConvDir = path.join(otherCwd, 'data', 'antigravity-home', '.gemini', 'antigravity', 'conversations');
     fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(projectConvDir, { recursive: true });
+    fs.mkdirSync(decoyConvDir, { recursive: true });
+    const t0 = Date.UTC(2026, 11, 20, 12, 0, 0);
+    const realSid = 'f0700001-1111-4111-8111-111111111111';
+    const decoySid = 'f0700002-2222-4222-8222-222222222222';
+    createSyntheticSessionDb(path.join(projectConvDir, `${realSid}.db`), [
+      { idx: 0, model: 'gemini-2.5-pro', freshInput: 1000, cacheRead: 0, visibleOutput: 200, thinking: 0, tsMs: t0 },
+    ]);
+    createSyntheticSessionDb(path.join(decoyConvDir, `${decoySid}.db`), [
+      { idx: 0, model: 'gemini-2.5-pro', freshInput: 9999, cacheRead: 0, visibleOutput: 999, thinking: 0, tsMs: t0 },
+    ]);
     const prevCwd = process.cwd();
     try {
       process.chdir(otherCwd);
@@ -4890,13 +4902,11 @@ describe('Historical step attribution bugfix (196ccea2)', () => {
         appStateDir: path.join(tmp, 'missing-app-state'),
         portable: { enabled: true, home_dir: 'data/antigravity-home' },
         projectRoot: tmp,
+        nowMs: t0 + 60_000,
         query: { range: 'all' },
       });
-      assert.equal(dash.sessions.length, 0);
-      assert.ok(
-        !dash.diagnostics?.conv_dir?.startsWith(otherCwd),
-        `conv_dir must not resolve against unrelated cwd: ${dash.diagnostics?.conv_dir}`
-      );
+      assert.equal(dash.sessions.length, 1);
+      assert.equal(dash.sessions[0].session_id, realSid);
     } finally {
       process.chdir(prevCwd);
       fs.rmSync(tmp, { recursive: true, force: true });

@@ -143,15 +143,35 @@ fn clean_nonneg_f64(value: f64) -> f64 {
     }
 }
 
+fn default_solo_start_mode() -> String {
+    "exact".into()
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct UsageSoloWindow {
     pub id: String,
     pub account_id: String,
     pub start_ms: u64,
-    pub end_ms: u64,
+    #[serde(default = "default_solo_start_mode")]
+    pub start_mode: String,
+    #[serde(default)]
+    pub end_ms: Option<u64>,
     #[serde(default)]
     pub note: String,
     pub created_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SoloAnomalyAlert {
+    pub window_id: String,
+    pub bucket: String,
+    pub window: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub quota_drop_pct: f64,
+    pub local_tokens: u64,
+    pub local_cost_usd: f64,
+    pub message: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -293,6 +313,16 @@ pub struct UsageAccountSummary {
     pub family_share_weekly_bucket: Option<String>,
     #[serde(default)]
     pub family_share_models: Vec<UsageCalibrationEstimate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_weekly_pool_usd: Option<f64>,
+    #[serde(default)]
+    pub effective_manual_weekly_pool_usd: f64,
+    #[serde(default)]
+    pub is_currently_solo: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_solo_window_id: Option<String>,
+    #[serde(default)]
+    pub solo_anomalies: Vec<SoloAnomalyAlert>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -341,6 +371,8 @@ pub struct UsageLedgerFile {
     pub solo_claimed_snapshot_ids: Vec<String>,
     #[serde(default)]
     pub solo_windows: Vec<UsageSoloWindow>,
+    #[serde(default)]
+    pub account_fingerprint_anchors: BTreeMap<String, u64>,
 }
 
 impl Default for UsageLedgerFile {
@@ -356,6 +388,7 @@ impl Default for UsageLedgerFile {
             unclaimed_fingerprints: Vec::new(),
             solo_claimed_snapshot_ids: Vec::new(),
             solo_windows: Vec::new(),
+            account_fingerprint_anchors: BTreeMap::new(),
         }
     }
 }
@@ -822,6 +855,181 @@ pub(crate) fn remove_account_from_stats_sidecar(
     atomic_write(&path, &bytes)
 }
 
+fn is_leap_year(year: i64) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: i64) -> Option<i64> {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 => Some(if is_leap_year(year) { 29 } else { 28 }),
+        _ => None,
+    }
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * mp + 2) / 5 + day - 1 - 719_468
+}
+
+fn parse_exact_digits(bytes: &[u8]) -> Option<i64> {
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut val = 0_i64;
+    for &b in bytes {
+        val = val.checked_mul(10)?.checked_add(i64::from(b - b'0'))?;
+    }
+    Some(val)
+}
+
+fn parse_frac_ms(frac: &str) -> Option<i64> {
+    if frac.is_empty() {
+        return Some(0);
+    }
+    if frac.len() > 9 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let b = frac.as_bytes();
+    let d0 = i64::from(b[0] - b'0');
+    let d1 = b.get(1).map_or(0, |c| i64::from(*c - b'0'));
+    let d2 = b.get(2).map_or(0, |c| i64::from(*c - b'0'));
+    Some(d0 * 100 + d1 * 10 + d2)
+}
+
+/// Returns the local OS timezone offset from UTC in minutes (east positive, e.g. UTC+8 -> `+480`).
+pub fn local_timezone_offset_minutes() -> i32 {
+    #[cfg(windows)]
+    {
+        crate::win32::local_timezone_offset_minutes()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// Parses compatible RFC 3339 / ISO-8601 / local datetime strings into epoch milliseconds.
+///
+/// Supported forms (strictly validated; rejects ambiguous or invalid input):
+/// - With timezone (`Z`, `z`, `±HH:MM`, `±HHMM`): `2026-12-22T01:00:00+08:00`, `2026-12-21T17:00:00Z`
+/// - Local datetime (uses `default_local_offset_min`): `2026-12-22T01:00`, `2026-12-22T01:00:00`,
+///   `2026-12-22 01:00`, `2026-12-22 01:00:00`, `2026/12/22 01:00`, `2026-12-22_01:00`
+pub fn parse_flexible_datetime_ms(input: &str, default_local_offset_min: i32) -> Option<u64> {
+    let s = input.trim_matches(|c: char| c.is_ascii_whitespace());
+    if s.is_empty() || !s.is_ascii() || !(-1439..=1439).contains(&default_local_offset_min) {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    // Strict YYYY<sep>MM<sep>DD (4-2-2 digits, '-' or '/', no mixing)
+    if bytes.len() < 16 {
+        return None;
+    }
+    let year = parse_exact_digits(&bytes[0..4])?;
+    let date_sep = bytes[4];
+    if date_sep != b'-' && date_sep != b'/' {
+        return None;
+    }
+    let month = parse_exact_digits(&bytes[5..7])?;
+    if bytes[7] != date_sep {
+        return None;
+    }
+    let day = parse_exact_digits(&bytes[8..10])?;
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let max_day = days_in_month(year, month)?;
+    if !(1..=max_day).contains(&day) {
+        return None;
+    }
+    let dt_sep = bytes[10];
+    if !matches!(dt_sep, b'T' | b't' | b' ' | b'_') {
+        return None;
+    }
+    // Strict HH:MM[:SS][.frac][tz]
+    let rest = &s[11..];
+    let rb = rest.as_bytes();
+    if rb.len() < 5 || rb[2] != b':' {
+        return None;
+    }
+    let hour = parse_exact_digits(&rb[0..2])?;
+    let minute = parse_exact_digits(&rb[3..5])?;
+    if !(0..24).contains(&hour) || !(0..60).contains(&minute) {
+        return None;
+    }
+    let mut pos = 5;
+    let second = if rb.get(pos) == Some(&b':') {
+        if pos + 3 > rb.len() {
+            return None;
+        }
+        let sec = parse_exact_digits(&rb[pos + 1..pos + 3])?;
+        if !(0..60).contains(&sec) {
+            return None;
+        }
+        pos += 3;
+        sec
+    } else {
+        0
+    };
+    let millis = if rb.get(pos) == Some(&b'.') {
+        let start = pos + 1;
+        let mut end = start;
+        while end < rb.len() && rb[end].is_ascii_digit() {
+            end += 1;
+        }
+        if end == start {
+            return None;
+        }
+        let ms = parse_frac_ms(&rest[start..end])?;
+        pos = end;
+        ms
+    } else {
+        0
+    };
+    let tz = &rest[pos..];
+    let offset_ms: i64 = if tz.is_empty() {
+        i64::from(default_local_offset_min) * 60_000
+    } else if tz == "Z" || tz == "z" {
+        0
+    } else {
+        let tb = tz.as_bytes();
+        let sign = match tb.first()? {
+            b'+' => 1_i64,
+            b'-' => -1_i64,
+            _ => return None,
+        };
+        let (oh, om) = if tb.len() == 6 && tb[3] == b':' {
+            (
+                parse_exact_digits(&tb[1..3])?,
+                parse_exact_digits(&tb[4..6])?,
+            )
+        } else if tb.len() == 5 {
+            (
+                parse_exact_digits(&tb[1..3])?,
+                parse_exact_digits(&tb[3..5])?,
+            )
+        } else {
+            return None;
+        };
+        if !(0..=23).contains(&oh) || !(0..=59).contains(&om) {
+            return None;
+        }
+        sign * (oh * 3600 + om * 60) * 1000
+    };
+    let days = days_from_civil(year, month, day);
+    let local_ms = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + minute * 60 + second)?
+        .checked_mul(1000)?
+        .checked_add(millis)?;
+    let utc_ms = local_ms.checked_sub(offset_ms)?;
+    u64::try_from(utc_ms).ok()
+}
+
 /// Parses ISO-8601 UTC or fixed-offset timestamps (`Z`, `+00:00`, `±HH:MM`) into signed epoch milliseconds.
 pub(crate) fn parse_iso_ms(text: &str) -> Option<i64> {
     let trimmed = text.trim();
@@ -857,22 +1065,8 @@ pub(crate) fn parse_iso_ms(text: &str) -> Option<i64> {
     if d.next().is_some() || !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
         return None;
     }
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let days_in_month = [
-        31,
-        if leap { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ][month as usize - 1];
-    if !(1..=days_in_month).contains(&day) {
+    let max_day = days_in_month(year, month)?;
+    if !(1..=max_day).contains(&day) {
         return None;
     }
     let (time, frac) = time.split_once('.').unwrap_or((time, ""));
@@ -884,18 +1078,11 @@ pub(crate) fn parse_iso_ms(text: &str) -> Option<i64> {
         || !(0..24).contains(&hour)
         || !(0..60).contains(&minute)
         || !(0..60).contains(&second)
-        || frac.len() > 9
-        || !frac.bytes().all(|b| b.is_ascii_digit())
     {
         return None;
     }
-    let millis: i64 = format!("{frac:0<3}")[..3].parse().ok()?;
-    let y = year - i64::from(month <= 2);
-    let era = y / 400;
-    let yoe = y - era * 400;
-    let mp = month + if month > 2 { -3 } else { 9 };
-    let days =
-        era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * mp + 2) / 5 + day - 1 - 719468;
+    let millis = parse_frac_ms(frac)?;
+    let days = days_from_civil(year, month, day);
     let utc_ms = ((days * 24 + hour) * 60 * 60 + minute * 60 + second) * 1000 + millis - offset_ms;
     Some(utc_ms)
 }
@@ -932,14 +1119,26 @@ fn round3(value: f64) -> f64 {
     (value * 1000.0).round() / 1000.0
 }
 
-fn reference_window_capacity_usd(tier: &str, window: &str) -> f64 {
-    match (tier, window) {
-        ("ultra", "5h") => 100.0,
-        ("ultra", "weekly") => 400.0,
-        ("pro", "5h") => 15.0,
-        ("pro", "weekly") => 60.0,
-        (_, "5h") => 50.0,
+pub fn default_weekly_pool_usd(tier: &str) -> f64 {
+    match tier {
+        "ultra" => 2400.0,
+        "pro" => 400.0,
         _ => 200.0,
+    }
+}
+
+pub fn effective_manual_weekly_pool_usd(account: &UsageAccount) -> f64 {
+    account
+        .manual_weekly_pool_usd
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or_else(|| default_weekly_pool_usd(&account.tier))
+}
+
+fn effective_manual_window_capacity_usd(account: &UsageAccount, window: &str) -> f64 {
+    let weekly = effective_manual_weekly_pool_usd(account);
+    match window {
+        "5h" => weekly / DERIVED_WEEKLY_DEFAULT_RATIO,
+        _ => weekly,
     }
 }
 
@@ -978,8 +1177,9 @@ fn resolve_window_pair<'a>(
     account: &UsageAccount,
     ledger: &UsageLedgerFile,
     window: &'a str,
+    allow_solo_account: bool,
 ) -> Option<ResolvedWindowPair<'a>> {
-    if !account.is_family_pool {
+    if !account.is_family_pool && !allow_solo_account {
         return None;
     }
     let window_duration = window_duration_ms(window)?;
@@ -1263,28 +1463,101 @@ fn sorted_cli_series<'a>(
     series
 }
 
-fn collect_solo_account_samples(
+fn detect_solo_anomalies_and_exclusions(
     target_account_id: &str,
-    window: &str,
-    bucket: &str,
     ledger: &UsageLedgerFile,
-) -> Vec<CalibrationSample> {
-    let Some(window_duration) = window_duration_ms(window) else {
-        return Vec::new();
-    };
-    let series = sorted_cli_series(ledger, target_account_id, window, bucket);
-    if series.len() < 2 {
-        return Vec::new();
-    }
-    let mut samples = Vec::new();
-    for pair in series.windows(2) {
-        if let Some(sample) =
-            eval_calibration_pair(pair[0].1, pair[1].1, bucket, window_duration, 3.0, ledger)
-        {
-            samples.push(sample);
+) -> (Vec<SoloAnomalyAlert>, HashSet<(String, String)>) {
+    let mut alerts = Vec::new();
+    let mut excluded_pairs: HashSet<(String, String)> = HashSet::new();
+    let mut seen_alert_keys: HashSet<(String, String, String, u64, u64)> = HashSet::new();
+
+    for sw in &ledger.solo_windows {
+        if sw.account_id != target_account_id {
+            continue;
+        }
+        let sw_end = sw.end_ms.unwrap_or(u64::MAX);
+        if sw.start_ms >= sw_end {
+            continue;
+        }
+        for window in ["5h", "weekly"] {
+            let Some(window_duration) = window_duration_ms(window) else {
+                continue;
+            };
+            let threshold = if window == "weekly" { 2.0 } else { 3.0 };
+            for bucket in ["gemini", "3p"] {
+                let series = sorted_cli_series(ledger, target_account_id, window, bucket);
+                let inside: Vec<&UsageQuotaSnapshot> = series
+                    .iter()
+                    .map(|(_, s)| *s)
+                    .filter(|s| s.recorded_at_ms >= sw.start_ms && s.recorded_at_ms <= sw_end)
+                    .collect();
+                if inside.len() < 2 {
+                    continue;
+                }
+                for pair in inside.windows(2) {
+                    let prev = pair[0];
+                    let curr = pair[1];
+                    if curr.recorded_at_ms.saturating_sub(prev.recorded_at_ms) > window_duration {
+                        continue;
+                    }
+                    if !same_reset_cycle(
+                        prev.reset_time_iso.as_deref(),
+                        curr.reset_time_iso.as_deref(),
+                    ) || is_refill_jump(
+                        prev.remaining_pct,
+                        curr.remaining_pct,
+                        prev.reset_time_iso.as_deref(),
+                        curr.reset_time_iso.as_deref(),
+                    ) {
+                        continue;
+                    }
+                    let drop_pct = prev.remaining_pct - curr.remaining_pct;
+                    if drop_pct < threshold {
+                        continue;
+                    }
+                    let (Some(prev_bl), Some(curr_bl)) = (
+                        ledger.snapshot_baselines.get(&prev.id),
+                        ledger.snapshot_baselines.get(&curr.id),
+                    ) else {
+                        continue;
+                    };
+                    let (prev_cost, prev_tokens) = prev_bl.pool_cost_and_tokens(bucket);
+                    let (curr_cost, curr_tokens) = curr_bl.pool_cost_and_tokens(bucket);
+                    let delta_cost = (curr_cost - prev_cost).max(0.0);
+                    let delta_tokens = curr_tokens.saturating_sub(prev_tokens);
+                    if delta_tokens < 1_000 && delta_cost < 0.01 {
+                        excluded_pairs.insert((prev.id.clone(), curr.id.clone()));
+                        let key = (
+                            sw.id.clone(),
+                            bucket.to_owned(),
+                            window.to_owned(),
+                            prev.recorded_at_ms,
+                            curr.recorded_at_ms,
+                        );
+                        if seen_alert_keys.insert(key) {
+                            let rounded_drop = round1(drop_pct);
+                            let rounded_cost = round2(delta_cost);
+                            alerts.push(SoloAnomalyAlert {
+                                window_id: sw.id.clone(),
+                                bucket: bucket.to_owned(),
+                                window: window.to_owned(),
+                                start_ms: prev.recorded_at_ms,
+                                end_ms: curr.recorded_at_ms,
+                                quota_drop_pct: rounded_drop,
+                                local_tokens: delta_tokens,
+                                local_cost_usd: rounded_cost,
+                                message: format!(
+                                    "独享时段 ({bucket}/{window}) 官方剩余额度下降 {rounded_drop:.1}%，但本机仅记录 {delta_tokens} tokens / ${rounded_cost:.2}；已疑似存在其他设备/他人消耗并从 WLS 标定中剔除。"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
         }
     }
-    samples
+    alerts.sort_by_key(|a| std::cmp::Reverse(a.end_ms));
+    (alerts, excluded_pairs)
 }
 
 fn collect_solo_window_samples(
@@ -1293,6 +1566,7 @@ fn collect_solo_window_samples(
     bucket: &str,
     ledger: &UsageLedgerFile,
     claimed_ids: &HashSet<&str>,
+    excluded_pairs: &HashSet<(String, String)>,
 ) -> Vec<CalibrationSample> {
     let Some(window_duration) = window_duration_ms(window) else {
         return Vec::new();
@@ -1309,7 +1583,7 @@ fn collect_solo_window_samples(
             return;
         }
         let key = (start.id.clone(), end.id.clone());
-        if seen_pairs.contains(&key) {
+        if seen_pairs.contains(&key) || excluded_pairs.contains(&key) {
             return;
         }
         if let Some(sample) =
@@ -1320,16 +1594,21 @@ fn collect_solo_window_samples(
         }
     };
 
-    // Source 1: Explicit solo_windows time ranges (with <=10m lead-in snap & cross-reset split).
+    // Source 1: Explicit solo_windows time ranges (per-account only; supports unbounded end_ms=None,
+    // <=10m lead-in snap, cross-reset split, and anomalous zero-usage segment exclusion).
     for sw in &ledger.solo_windows {
-        if sw.account_id != target_account_id || sw.start_ms >= sw.end_ms {
+        if sw.account_id != target_account_id {
+            continue;
+        }
+        let sw_end = sw.end_ms.unwrap_or(u64::MAX);
+        if sw.start_ms >= sw_end {
             continue;
         }
         let lead_in_start = sw.start_ms.saturating_sub(SOLO_WINDOW_LEAD_IN_MS);
         let mut inside: Vec<&UsageQuotaSnapshot> = series
             .iter()
             .map(|(_, s)| *s)
-            .filter(|s| s.recorded_at_ms >= sw.start_ms && s.recorded_at_ms <= sw.end_ms)
+            .filter(|s| s.recorded_at_ms >= sw.start_ms && s.recorded_at_ms <= sw_end)
             .collect();
         if let Some(lead) = series
             .iter()
@@ -1344,8 +1623,9 @@ fn collect_solo_window_samples(
         let mut seg_start = inside[0];
         let mut seg_prev = inside[0];
         for &curr in &inside[1..] {
-            let split = curr.recorded_at_ms.saturating_sub(seg_start.recorded_at_ms)
-                > window_duration
+            let pair_excluded = excluded_pairs.contains(&(seg_prev.id.clone(), curr.id.clone()));
+            let split = pair_excluded
+                || curr.recorded_at_ms.saturating_sub(seg_start.recorded_at_ms) > window_duration
                 || !same_reset_cycle(
                     seg_start.reset_time_iso.as_deref(),
                     curr.reset_time_iso.as_deref(),
@@ -1375,7 +1655,8 @@ fn collect_solo_window_samples(
                 continue;
             }
             let start = series[i - 1].1;
-            if curr.recorded_at_ms.saturating_sub(start.recorded_at_ms) > window_duration
+            if excluded_pairs.contains(&(start.id.clone(), curr.id.clone()))
+                || curr.recorded_at_ms.saturating_sub(start.recorded_at_ms) > window_duration
                 || !same_reset_cycle(
                     start.reset_time_iso.as_deref(),
                     curr.reset_time_iso.as_deref(),
@@ -1394,7 +1675,9 @@ fn collect_solo_window_samples(
             while end_idx + 1 < series.len() {
                 let prev_in_run = series[end_idx].1;
                 let next = series[end_idx + 1].1;
-                if !claimed_ids.contains(next.id.as_str()) {
+                if !claimed_ids.contains(next.id.as_str())
+                    || excluded_pairs.contains(&(prev_in_run.id.clone(), next.id.clone()))
+                {
                     break;
                 }
                 if next.recorded_at_ms.saturating_sub(start.recorded_at_ms) > window_duration
@@ -1624,7 +1907,6 @@ fn median_sorted(vals: &[f64]) -> f64 {
 fn calibration_priority(formula_id: &str) -> u8 {
     match formula_id {
         "solo_window_calibrated" => 3,
-        "solo_account_calibrated" => 2,
         "solo_5h_derived_weekly" => 1,
         _ => 0,
     }
@@ -1657,10 +1939,14 @@ fn pick_primary_window_share(
 
 fn compute_family_share_models(
     account: &UsageAccount,
-    usage: &Usage,
     ledger: &UsageLedgerFile,
+    excluded_pairs: &HashSet<(String, String)>,
 ) -> Vec<UsageCalibrationEstimate> {
-    if !account.is_family_pool {
+    let has_account_solo_windows = ledger
+        .solo_windows
+        .iter()
+        .any(|w| w.account_id == account.id);
+    if !account.is_family_pool && !has_account_solo_windows {
         return Vec::new();
     }
     let claimed_set: HashSet<&str> = ledger
@@ -1671,6 +1957,7 @@ fn compute_family_share_models(
     let t_ref_ms = ledger
         .quota_snapshots
         .iter()
+        .filter(|s| s.account_id == account.id)
         .map(|s| s.recorded_at_ms)
         .max()
         .unwrap_or(0);
@@ -1679,63 +1966,42 @@ fn compute_family_share_models(
     let mut fit_5h_by_bucket: BTreeMap<&str, WlsFitResult> = BTreeMap::new();
 
     for window in ["5h", "weekly"] {
-        let Some(pair) = resolve_window_pair(account, ledger, window) else {
+        let Some(pair) = resolve_window_pair(account, ledger, window, has_account_solo_windows)
+        else {
             continue;
         };
-        // Channel (a): builtin_default — always emitted, never overwritten.
-        let builtin_cap = reference_window_capacity_usd(&account.tier, window);
+        // Track A (strictly separated from Track B): manual_reference (if user configured) or
+        // builtin_default ($2400/wk Ultra, $400/wk Pro).
+        let manual_cap = effective_manual_window_capacity_usd(account, window);
+        let (ref_id, ref_label) = if account.manual_weekly_pool_usd.is_some() {
+            ("manual_reference", "手动参考池容")
+        } else {
+            ("builtin_default", "内置默认池容")
+        };
         models.push(build_calibration_estimate(
-            "builtin_default",
-            "内置默认池容",
+            ref_id,
+            ref_label,
             &pair,
-            builtin_cap,
+            manual_cap,
             0,
             false,
             account.share_budget_pct,
             None,
             None,
-            "builtin_default",
+            ref_id,
         ));
 
-        // Channel (b): solo_account_calibrated — same-tier non-family accounts (cli-only).
-        let mut solo_samples = Vec::new();
-        for other in &usage.accounts {
-            if !other.is_family_pool && other.tier == account.tier {
-                solo_samples.extend(collect_solo_account_samples(
-                    &other.id,
-                    window,
-                    pair.bucket,
-                    ledger,
-                ));
-            }
-        }
-        if !solo_samples.is_empty() {
-            let mut solo_caps: Vec<f64> = solo_samples
-                .iter()
-                .map(|s| (s.delta_usd / s.delta_pool_pct) * 100.0)
-                .collect();
-            let mut solo_deltas: Vec<f64> = solo_samples.iter().map(|s| s.delta_pool_pct).collect();
-            solo_caps.sort_by(f64::total_cmp);
-            solo_deltas.sort_by(f64::total_cmp);
-            let cap = median_sorted(&solo_caps);
-            let med_delta = median_sorted(&solo_deltas);
-            models.push(build_calibration_estimate(
-                "solo_account_calibrated",
-                "独享账号标定",
-                &pair,
-                cap,
-                solo_caps.len(),
-                false,
-                account.share_budget_pct,
-                Some(med_delta),
-                None,
-                "wls_linear",
-            ));
-        }
-
-        // Channel (c): solo_window_calibrated — explicit solo_windows + cli solo_claimed_snapshot_ids.
-        let window_samples =
-            collect_solo_window_samples(&account.id, window, pair.bucket, ledger, &claimed_set);
+        // Track B (strictly per-account, zero cross-account borrowing):
+        // solo_window_calibrated — this account's own solo_windows + cli solo_claimed_snapshot_ids,
+        // with zero-usage anomalous drops excluded from WLS regression.
+        let window_samples = collect_solo_window_samples(
+            &account.id,
+            window,
+            pair.bucket,
+            ledger,
+            &claimed_set,
+            excluded_pairs,
+        );
         if let Some(fit) = fit_wls_origin_capacity(&window_samples, t_ref_ms) {
             if window == "5h" {
                 fit_5h_by_bucket.insert(pair.bucket, fit.clone());
@@ -1761,6 +2027,7 @@ fn compute_family_share_models(
                     pair.bucket,
                     ledger,
                     &claimed_set,
+                    excluded_pairs,
                 );
                 fit_wls_origin_capacity(&s5, t_ref_ms)
             });
@@ -1790,11 +2057,8 @@ pub(crate) fn compute_family_share_for_window(
     ledger: &UsageLedgerFile,
     window: &str,
 ) -> Option<(UsageFamilyShare, String)> {
-    let usage = Usage {
-        accounts: vec![account.clone()],
-        ..Default::default()
-    };
-    let models = compute_family_share_models(account, &usage, ledger);
+    let (_, excluded_pairs) = detect_solo_anomalies_and_exclusions(&account.id, ledger);
+    let models = compute_family_share_models(account, ledger, &excluded_pairs);
     pick_primary_window_share(&models, window)
 }
 
@@ -1817,11 +2081,42 @@ pub(crate) fn build_usage_ledger_with_status(
     build_usage_ledger_with_context(usage, file, auto_probe_status, None)
 }
 
+fn apply_exact_solo_share(share: &mut UsageFamilyShare) {
+    share.my_est_pct = share.pool_used_delta_pct;
+    share.others_est_pct = 0.0;
+    share.precision = "exact_solo".into();
+    share.truncated_by_pool_cap = false;
+    share.level = if share.budget_pct <= 0.0 {
+        if share.my_est_pct > 0.0 { "over" } else { "ok" }
+    } else if share.my_est_pct >= share.budget_pct {
+        "over"
+    } else if share.my_est_pct >= share.budget_pct * 0.8 {
+        "warn"
+    } else {
+        "ok"
+    }
+    .into();
+}
+
 pub(crate) fn build_usage_ledger_with_context(
     usage: &Usage,
     file: &UsageLedgerFile,
     auto_probe_status: Option<UsageAutoProbeStatus>,
     app_state_dir: Option<&Path>,
+) -> UsageLedger {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    build_usage_ledger_with_context_at(usage, file, auto_probe_status, app_state_dir, now_ms)
+}
+
+pub(crate) fn build_usage_ledger_with_context_at(
+    usage: &Usage,
+    file: &UsageLedgerFile,
+    auto_probe_status: Option<UsageAutoProbeStatus>,
+    app_state_dir: Option<&Path>,
+    now_ms: u64,
 ) -> UsageLedger {
     let detected_fingerprint = detect_current_fingerprint_for_dir(app_state_dir);
     let detected_account_id = detected_fingerprint.as_ref().and_then(|fp| {
@@ -1859,20 +2154,44 @@ pub(crate) fn build_usage_ledger_with_context(
                 })
                 .map(|(_, s)| s.clone())
         };
-        let family_share_models = compute_family_share_models(account, usage, file);
-        let (family_share_5h, family_share_5h_bucket) =
+        let active_solo_window = file
+            .solo_windows
+            .iter()
+            .filter(|w| {
+                w.account_id == account.id
+                    && w.start_ms <= now_ms
+                    && w.end_ms.is_none_or(|end| now_ms < end)
+            })
+            .max_by_key(|w| w.start_ms);
+        let is_currently_solo = active_solo_window.is_some();
+        let active_solo_window_id = active_solo_window.map(|w| w.id.clone());
+
+        let (solo_anomalies, excluded_pairs) =
+            detect_solo_anomalies_and_exclusions(&account.id, file);
+        let family_share_models = compute_family_share_models(account, file, &excluded_pairs);
+        let (mut family_share_5h, family_share_5h_bucket) =
             match pick_primary_window_share(&family_share_models, "5h") {
                 Some((share, bucket)) => (Some(share), Some(bucket)),
                 None => (None, None),
             };
-        let (family_share_weekly, family_share_weekly_bucket) =
+        let (mut family_share_weekly, family_share_weekly_bucket) =
             match pick_primary_window_share(&family_share_models, "weekly") {
                 Some((share, bucket)) => (Some(share), Some(bucket)),
                 None => (None, None),
             };
+        if is_currently_solo {
+            if let Some(ref mut s5) = family_share_5h {
+                apply_exact_solo_share(s5);
+            }
+            if let Some(ref mut sw) = family_share_weekly {
+                apply_exact_solo_share(sw);
+            }
+        }
         let family_share = family_share_5h
             .clone()
             .or_else(|| family_share_weekly.clone());
+        let manual_weekly_pool_usd = account.manual_weekly_pool_usd;
+        let effective_manual_weekly_pool_usd = effective_manual_weekly_pool_usd(account);
         accounts.push(UsageAccountSummary {
             id: account.id.clone(),
             label: account.label.clone(),
@@ -1894,6 +2213,11 @@ pub(crate) fn build_usage_ledger_with_context(
             family_share_5h_bucket,
             family_share_weekly_bucket,
             family_share_models,
+            manual_weekly_pool_usd,
+            effective_manual_weekly_pool_usd,
+            is_currently_solo,
+            active_solo_window_id,
+            solo_anomalies,
         });
     }
     let claimed_fps: HashSet<&str> = usage
@@ -1979,6 +2303,11 @@ fn apply_account(table: &mut dyn TableLike, account: &UsageAccount) {
             "auto_match_fingerprint",
             &account.auto_match_fingerprint,
         );
+    }
+    if let Some(weekly_pool) = account.manual_weekly_pool_usd {
+        set_float(table, "manual_weekly_pool_usd", weekly_pool);
+    } else {
+        table.remove("manual_weekly_pool_usd");
     }
 }
 

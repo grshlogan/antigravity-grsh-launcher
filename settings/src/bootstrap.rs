@@ -235,9 +235,30 @@ fn is_module_enabled(settings: &Settings, gated: Option<&str>) -> bool {
     }
 }
 
+fn is_component_module_enabled(settings: &Settings, comp: &ManifestComponent) -> bool {
+    if !settings.modules.app && matches!(comp.id.as_str(), "app" | "proxy-hook" | "langpack") {
+        return false;
+    }
+    is_module_enabled(settings, comp.gated_by_module.as_deref())
+}
+
+fn component_effectively_required(comp: &ManifestComponent, settings: &Settings) -> bool {
+    if settings.modules.app {
+        comp.required
+    } else {
+        matches!(comp.id.as_str(), "mihomo" | "cli")
+    }
+}
+
 fn assert_module_enabled(settings: &Settings, comp: &ManifestComponent) -> Result<()> {
-    if !is_module_enabled(settings, comp.gated_by_module.as_deref()) {
-        let module = comp.gated_by_module.as_deref().unwrap_or("unknown");
+    if !is_component_module_enabled(settings, comp) {
+        let module = if !settings.modules.app
+            && matches!(comp.id.as_str(), "app" | "proxy-hook" | "langpack")
+        {
+            "app"
+        } else {
+            comp.gated_by_module.as_deref().unwrap_or("unknown")
+        };
         return Err(ConfigError::new(
             "MODULE_DISABLED",
             &format!("modules.{module}"),
@@ -524,7 +545,8 @@ pub fn prevalidate_zip(path: &Path) -> Result<ZipInspection> {
 
         let mut uncomp_size = u64::from(uncomp_size_32);
         let mut comp_size = u64::from(comp_size_32);
-        if uncomp_size_32 == u32::MAX || comp_size_32 == u32::MAX {
+        let mut local_offset = u64::from(local_offset_32);
+        if uncomp_size_32 == u32::MAX || comp_size_32 == u32::MAX || local_offset_32 == u32::MAX {
             let extra = &cd[cursor + 46 + name_len..cursor + 46 + name_len + extra_len];
             let mut ep = 0_usize;
             let mut found_zip64 = false;
@@ -546,8 +568,12 @@ pub fn prevalidate_zip(path: &Path) -> Result<ZipInspection> {
                     if comp_size_32 == u32::MAX {
                         comp_size = read_u64_le(payload, p)
                             .ok_or_else(|| archive_unsafe("ZIP64 压缩大小截断。"))?;
+                        p += 8;
                     }
-                    let _ = local_offset_32;
+                    if local_offset_32 == u32::MAX {
+                        local_offset = read_u64_le(payload, p)
+                            .ok_or_else(|| archive_unsafe("ZIP64 本地文件偏移截断。"))?;
+                    }
                     found_zip64 = true;
                     break;
                 }
@@ -559,6 +585,37 @@ pub fn prevalidate_zip(path: &Path) -> Result<ZipInspection> {
         }
         if comp_size > MAX_ZIP_UNCOMPRESSED_BYTES {
             return Err(archive_unsafe("ZIP 压缩条目大小超出 1 GiB 安全上限。"));
+        }
+
+        // Defense-in-depth parity check: Local File Header signature & filename must match CD.
+        if local_offset.saturating_add(30) > cd_offset {
+            return Err(archive_unsafe("ZIP 本地文件头偏移越界。"));
+        }
+        file.seek(SeekFrom::Start(local_offset))
+            .map_err(|_| archive_unsafe("无法定位 ZIP 本地文件头。"))?;
+        let mut lfh = [0_u8; 30];
+        file.read_exact(&mut lfh)
+            .map_err(|_| archive_unsafe("读取 ZIP 本地文件头失败。"))?;
+        if lfh[0..4] != [0x50, 0x4b, 0x03, 0x04] {
+            return Err(archive_unsafe("ZIP 本地文件头签名无效。"));
+        }
+        let lfh_name_len =
+            read_u16_le(&lfh, 26).ok_or_else(|| archive_unsafe("LFH 文件名长度截断。"))? as usize;
+        if lfh_name_len != name_len
+            || local_offset
+                .saturating_add(30)
+                .saturating_add(lfh_name_len as u64)
+                > cd_offset
+        {
+            return Err(archive_unsafe("ZIP 本地文件头与中央目录文件名长度不一致。"));
+        }
+        let mut lfh_name = vec![0_u8; lfh_name_len];
+        file.read_exact(&mut lfh_name)
+            .map_err(|_| archive_unsafe("读取 ZIP 本地文件名失败。"))?;
+        if lfh_name.as_slice() != name_bytes {
+            return Err(archive_unsafe(
+                "ZIP 本地文件头与中央目录文件名不一致，已拒绝解压。",
+            ));
         }
 
         total_uncompressed = total_uncompressed
@@ -808,12 +865,48 @@ fn copy_dir_recursive_for_swap(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+struct SlotSwapGuard {
+    slot_dir: PathBuf,
+    backup_dir: Option<PathBuf>,
+    committed: bool,
+}
+
+impl SlotSwapGuard {
+    fn noop(slot_dir: &Path) -> Self {
+        Self {
+            slot_dir: slot_dir.to_path_buf(),
+            backup_dir: None,
+            committed: true,
+        }
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+        if let Some(backup) = self.backup_dir.take() {
+            let _ = fs::remove_dir_all(backup);
+        }
+    }
+}
+
+impl Drop for SlotSwapGuard {
+    fn drop(&mut self) {
+        if !self.committed
+            && let Some(backup) = self.backup_dir.take()
+        {
+            if self.slot_dir.exists() {
+                let _ = fs::remove_dir_all(&self.slot_dir);
+            }
+            let _ = fs::rename(&backup, &self.slot_dir);
+        }
+    }
+}
+
 fn swap_directory_slot(
     root: &Path,
     content_root: &Path,
     slot_dir: &Path,
     preserve_files: &[&str],
-) -> Result<()> {
+) -> Result<SlotSwapGuard> {
     let parent = slot_dir
         .parent()
         .ok_or_else(|| ConfigError::new("FILE_WRITE", "target", "目标槽位缺少父目录。"))?;
@@ -869,10 +962,11 @@ fn swap_directory_slot(
             "无法将新组件目录切换至目标槽位，已尝试回滚。",
         ));
     }
-    if had_existing {
-        let _ = fs::remove_dir_all(&backup);
-    }
-    Ok(())
+    Ok(SlotSwapGuard {
+        slot_dir: slot_dir.to_path_buf(),
+        backup_dir: had_existing.then_some(backup),
+        committed: false,
+    })
 }
 
 fn slot_uses_single_file_install(comp: &ManifestComponent) -> bool {
@@ -1337,7 +1431,8 @@ fn inspect_component_state(
     comp: &ManifestComponent,
 ) -> (Value, Vec<Value>) {
     let mut issues = Vec::new();
-    let module_enabled = is_module_enabled(settings, comp.gated_by_module.as_deref());
+    let module_enabled = is_component_module_enabled(settings, comp);
+    let required_effective = component_effectively_required(comp, settings);
     let can_download = component_can_download(comp);
     let entry_path = resolve_installed_entry_path(root, settings, comp);
     let mut installed = false;
@@ -1434,7 +1529,7 @@ fn inspect_component_state(
         }
     } else if !module_enabled {
         status = "disabled_by_module";
-    } else if comp.required {
+    } else if required_effective {
         issues.push(json!({
             "id": comp.id,
             "code": "COMPONENT_MISSING",
@@ -1447,7 +1542,7 @@ fn inspect_component_state(
         "display_name": comp.display_name,
         "pinned_version": comp.pinned_version,
         "license": comp.license,
-        "required": comp.required,
+        "required": required_effective,
         "gated_by_module": comp.gated_by_module,
         "module_enabled": module_enabled,
         "mode": comp.mode,
@@ -1476,7 +1571,7 @@ pub fn get_runtime_components(root: &Path, settings: &Settings) -> Result<Value>
     let mut missing_required = Vec::new();
     for comp in &manifest.components {
         let (row, _) = inspect_component_state(root, settings, comp);
-        if comp.required && row["installed"] != true {
+        if component_effectively_required(comp, settings) && row["installed"] != true {
             missing_required.push(comp.id.clone());
         }
         rows.push(row);
@@ -1505,7 +1600,7 @@ pub fn verify_runtime_components(
     let mut all_required_ready = true;
     for comp in selected {
         let (row, mut issues) = inspect_component_state(root, settings, comp);
-        if comp.required && row["status"] != "installed" {
+        if component_effectively_required(comp, settings) && row["status"] != "installed" {
             all_required_ready = false;
         }
         rows.push(row);
@@ -1531,11 +1626,12 @@ pub fn install_runtime_component(
     let comp = find_component(&manifest, id)?;
     assert_module_enabled(settings, comp)?;
     if comp.mode == "guided_import_only" {
-        return Err(ConfigError::new(
-            "BOOTSTRAP_IMPORT_ONLY",
-            &comp.id,
-            "该组件为专有许可程序，仅支持从官方页面下载后通过离线导入安装。",
-        ));
+        let msg = if comp.license.contains("Proprietary") {
+            "该组件为专有许可程序，仅支持从官方页面下载后通过离线导入安装。"
+        } else {
+            "该组件当前采用官方页引导下载后离线导入安装，请前往官方页面获取安装包并通过离线导入完成部署。"
+        };
+        return Err(ConfigError::new("BOOTSTRAP_IMPORT_ONLY", &comp.id, msg));
     }
     if active.is_component_in_use(&comp.id) {
         return Err(ConfigError::new(
@@ -1592,6 +1688,7 @@ pub fn install_runtime_component(
     let slot_dir = owned_path(root, &comp.target_slot)?;
     crate::profile::reject_reparse(root, &slot_dir)?;
 
+    let mut swap_guard = SlotSwapGuard::noop(&slot_dir);
     let installed_entry = if comp.archive_kind == "zip" {
         if let Err(err) = prevalidate_zip(&part_path) {
             let _ = fs::remove_file(&part_path);
@@ -1631,7 +1728,7 @@ pub fn install_runtime_component(
             } else {
                 &[]
             };
-            swap_directory_slot(root, &content_root, &slot_dir, preserve)?;
+            swap_guard = swap_directory_slot(root, &content_root, &slot_dir, preserve)?;
         }
         target_entry
     } else if comp.archive_kind == "file" {
@@ -1649,6 +1746,7 @@ pub fn install_runtime_component(
 
     let _ = fs::remove_file(&part_path);
     let deployed_files = run_post_install_hook(root, settings, &manifest, comp, &slot_dir)?;
+    swap_guard.commit();
     let actual_sha256 = hash_file(&installed_entry)?;
     let checksum_matched = comp
         .binary_sha256
@@ -1864,18 +1962,20 @@ pub fn import_runtime_component(
     }
 
     let installed_entry = slot_dir.join(&comp.entry_rel);
-    if slot_uses_single_file_install(comp) {
+    let swap_guard = if slot_uses_single_file_install(comp) {
         atomic_copy_file_streaming(root, &staged_entry, &installed_entry)?;
+        SlotSwapGuard::noop(&slot_dir)
     } else {
         let preserve: &[&str] = if comp.id == "app" {
             &["version.dll", "config.json"]
         } else {
             &[]
         };
-        swap_directory_slot(root, &content_root, &slot_dir, preserve)?;
-    }
+        swap_directory_slot(root, &content_root, &slot_dir, preserve)?
+    };
 
     let deployed_files = run_post_install_hook(root, settings, &manifest, comp, &slot_dir)?;
+    swap_guard.commit();
     let actual_sha256 = hash_file(&installed_entry)?;
     let checksum_matched = comp
         .binary_sha256

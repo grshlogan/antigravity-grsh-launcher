@@ -32,6 +32,7 @@ section!(Portable {
     inherit_git_config: bool = false
 });
 section!(Modules {
+    app: bool = true,
     hotspot: bool = false,
     firefox: bool = false,
     langpack: bool = true,
@@ -152,6 +153,8 @@ pub struct UsageAccount {
     pub share_budget_pct: f64,
     #[serde(default)]
     pub auto_match_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_weekly_pool_usd: Option<f64>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -307,6 +310,7 @@ pub fn valid_proxy_url(raw: &str) -> bool {
     if hostport.is_empty() {
         return false;
     }
+    let is_bracketed_ipv6 = hostport.starts_with('[');
     let (host, port) = if let Some(after_bracket) = hostport.strip_prefix('[') {
         let Some((ipv6, tail)) = after_bracket.split_once(']') else {
             return false;
@@ -326,7 +330,7 @@ pub fn valid_proxy_url(raw: &str) -> bool {
     } else {
         (hostport, None)
     };
-    if host.is_empty() || host.contains(['[', ']']) {
+    if host.is_empty() || (!is_bracketed_ipv6 && host.contains(['[', ']', ':'])) {
         return false;
     }
     if let Some(port) = port
@@ -868,6 +872,14 @@ impl Settings {
                 return Err(invalid(
                     "usage.accounts",
                     "本地账号自动识别指纹须为 16 位小写十六进制 SHA-256 前缀且不可重复。",
+                ));
+            }
+            if let Some(pool_usd) = account.manual_weekly_pool_usd
+                && (!pool_usd.is_finite() || pool_usd <= 0.0 || pool_usd > 1_000_000.0)
+            {
+                return Err(invalid(
+                    "usage.accounts",
+                    "手动参考周池等效 API 美元须在 0–1,000,000 之间且为有限正数。",
                 ));
             }
         }

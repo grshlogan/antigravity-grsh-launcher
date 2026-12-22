@@ -39,7 +39,7 @@ pub struct ControlResponse {
     pub error: Option<ConfigError>,
     pub status: Option<Value>,
 }
-pub const ACTIONS: [&str; 63] = [
+pub const ACTIONS: [&str; 64] = [
     "Status",
     "StartApp",
     "StopApp",
@@ -103,6 +103,7 @@ pub const ACTIONS: [&str; 63] = [
     "InstallRuntimeComponent",
     "ImportRuntimeComponent",
     "VerifyRuntimeComponents",
+    "GetCliIntegration",
 ];
 
 pub fn execute_action(root: &Path, action: &str, payload: Value) -> ControlResponse {
@@ -156,6 +157,7 @@ fn execute_native(root: &Path, action: &str, payload: Value) -> ControlResponse 
             "CheckAppUpdate",
             "GetRuntimeComponents",
             "VerifyRuntimeComponents",
+            "GetCliIntegration",
         ]
         .contains(&action);
         let lock = if readonly {
@@ -407,7 +409,15 @@ struct SetUsageSoloWindowPayload {
     #[serde(default)]
     start_ms: Option<u64>,
     #[serde(default)]
+    start_iso: Option<String>,
+    #[serde(default)]
+    start_mode: Option<String>,
+    #[serde(default)]
     end_ms: Option<u64>,
+    #[serde(default)]
+    end_iso: Option<String>,
+    #[serde(default)]
+    unbounded: Option<bool>,
     #[serde(default)]
     note: Option<String>,
 }
@@ -758,7 +768,11 @@ fn dispatch(
                     id: p.id,
                     account_id: p.account_id,
                     start_ms: p.start_ms,
+                    start_iso: p.start_iso,
+                    start_mode: p.start_mode,
                     end_ms: p.end_ms,
+                    end_iso: p.end_iso,
+                    unbounded: p.unbounded,
                     note: p.note,
                 })?,
             );
@@ -849,6 +863,7 @@ fn dispatch(
             crate::profile::reject_reparse(&context.root, &path)?;
             crate::atomic_write(&path, document.as_bytes())?;
             if let Ok(loaded) = crate::load(&context.root) {
+                context.effective.modules = loaded.settings.modules;
                 context.effective.usage = loaded.settings.usage;
                 let sync = context.sync_langpack_runtime_if_present();
                 context.warn_on_error("LANGPACK_SYNC_FAILED", sync);
@@ -914,6 +929,10 @@ fn dispatch(
                     )?);
                     "运行组件清单与状态已读取。"
                 }
+                "GetCliIntegration" => {
+                    data = Some(context.get_cli_integration()?);
+                    "CLI 集成与认证状态已读取。"
+                }
                 "StopHotspot" => {
                     context.stop_hotspot()?;
                     "受控热点已停止。"
@@ -957,7 +976,9 @@ fn dispatch(
                     "专用核心已停止。"
                 }
                 "StartApp" | "StartFirefox" => {
-                    if action == "StartFirefox" {
+                    if action == "StartApp" {
+                        context.assert_app_module_enabled()?;
+                    } else {
                         context.assert_firefox_module_enabled()?;
                         context.assert_selected_profile()?;
                     }

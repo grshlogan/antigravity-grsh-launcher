@@ -1,5 +1,6 @@
 //! Native settings and project-owned control. Private credentials are never returned.
 pub mod bootstrap;
+pub mod cli_shim;
 mod config;
 pub mod control;
 mod integrity;

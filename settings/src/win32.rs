@@ -810,6 +810,49 @@ pub(crate) fn listeners() -> Result<Vec<Listener>> {
     Ok(result)
 }
 
+/// Returns the host's current local UTC offset in minutes (`UTC+8` -> `+480`, `UTC-5` -> `-300`).
+/// Falls back to `0` (UTC) if the Win32 query fails or reports an out-of-range bias.
+pub(crate) fn local_timezone_offset_minutes() -> i32 {
+    use windows_sys::Win32::System::Time::{
+        GetTimeZoneInformation, TIME_ZONE_ID_INVALID, TIME_ZONE_INFORMATION,
+    };
+    const TIME_ZONE_ID_UNKNOWN: u32 = 0;
+    const TIME_ZONE_ID_STANDARD: u32 = 1;
+    const TIME_ZONE_ID_DAYLIGHT: u32 = 2;
+
+    let mut tzi = TIME_ZONE_INFORMATION::default();
+    // SAFETY: `tzi` is an initialized, writable `TIME_ZONE_INFORMATION` living for the call.
+    let id = unsafe { GetTimeZoneInformation(&mut tzi) };
+    if id == TIME_ZONE_ID_INVALID {
+        return 0;
+    }
+    let total_bias = match id {
+        TIME_ZONE_ID_UNKNOWN => Some(tzi.Bias),
+        TIME_ZONE_ID_STANDARD => tzi.Bias.checked_add(tzi.StandardBias),
+        TIME_ZONE_ID_DAYLIGHT => tzi.Bias.checked_add(tzi.DaylightBias),
+        _ => None,
+    };
+    total_bias
+        .and_then(i32::checked_neg)
+        .filter(|m| (-1439..=1439).contains(m))
+        .unwrap_or(0)
+}
+
+unsafe extern "system" fn shim_ctrl_handler(ctrl_type: u32) -> i32 {
+    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
+    i32::from(ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT)
+}
+
+/// Registers a custom console control handler that absorbs `CTRL_C` / `CTRL_BREAK`
+/// in the shim process without setting the inheritable NULL ignore flag, so interactive
+/// child `agy.exe` receives console interrupts normally.
+pub(crate) fn ignore_console_ctrl_signals() -> bool {
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    // SAFETY: `shim_ctrl_handler` is a valid `'static` Win32 console handler with matching ABI
+    // that performs no allocations, locks, or panics.
+    unsafe { SetConsoleCtrlHandler(Some(shim_ctrl_handler), 1) != 0 }
+}
+
 pub(crate) fn random_token() -> Result<String> {
     use windows_sys::Win32::Security::Cryptography::{
         BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,

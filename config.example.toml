@@ -26,6 +26,7 @@ inherit_git_config = false
 
 [modules]
 # Optional modules stay off by default for minimal open-source deployments.
+app = true
 hotspot = false
 firefox = false
 langpack = true

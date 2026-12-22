@@ -74,7 +74,13 @@ function Assert-NoReparseChain {
 
 function Test-UnsafeRoot {
     param([string]$Candidate)
+    if ($Candidate.StartsWith('\\')) {
+        return $true
+    }
     $full = [System.IO.Path]::GetFullPath($Candidate).TrimEnd('\', '/')
+    if ($full.StartsWith('\\')) {
+        return $true
+    }
     $driveRoot = [System.IO.Path]::GetPathRoot($full).TrimEnd('\', '/')
     if ($full.Equals($driveRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
         return $true
@@ -93,7 +99,13 @@ function Test-UnsafeRoot {
             }
         }
     }
+    $usersParent = if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        Split-Path -Parent $env:USERPROFILE
+    } else {
+        ''
+    }
     $exactBlocked = @(
+        $usersParent,
         $env:USERPROFILE,
         $env:APPDATA,
         $env:LOCALAPPDATA
@@ -527,7 +539,12 @@ catch {
     if ($configUpdated -and $null -ne $configShaBefore) {
         $cfgBackup = Join-Path -Path $backupDir -ChildPath 'config.toml'
         if (Test-Path -LiteralPath $cfgBackup) {
-            Copy-Item -LiteralPath $cfgBackup -Destination $configPath -Force
+            try {
+                Copy-Item -LiteralPath $cfgBackup -Destination $configPath -Force
+            }
+            catch {
+                Write-Diag ("Rollback warning restoring config.toml: {0}" -f $_.Exception.Message)
+            }
         }
     }
     $errCode = if ($failureMessage -like 'HASH_MISMATCH:*') { 'HASH_MISMATCH' } else { 'MIGRATION_FAILED' }
