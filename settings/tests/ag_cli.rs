@@ -472,3 +472,139 @@ fn ag_cli_rejects_ntfs_junction_ag_home_in_check_and_live_launch() {
         "junction target must remain completely empty, found: {entries:?}"
     );
 }
+
+#[test]
+fn cli_auth_code_guard_rules_and_live_login_injection() {
+    use ag_settings::cli_shim::{CliAuthAction, apply_auth_code_guard, parse_shim_args};
+
+    // 1. Parser recognizes --ag-allow-browser prefix flag.
+    let parsed = parse_shim_args(
+        ["--ag-allow-browser", "login"]
+            .into_iter()
+            .map(String::from),
+    )
+    .unwrap();
+    assert!(parsed.allow_browser);
+    assert_eq!(parsed.forward_args, vec!["login"]);
+
+    // 2. Default ON: `login` gets `--no-browser`, while `--status` / `--help` do not.
+    let mut args = vec!["--no-server".into(), "login".into()];
+    assert_eq!(
+        apply_auth_code_guard(&mut args, true, false, true, false, false),
+        CliAuthAction::RunDirect
+    );
+    assert_eq!(args, vec!["--no-server", "login", "--no-browser"]);
+
+    let mut status_args = vec!["login".into(), "--status".into()];
+    assert_eq!(
+        apply_auth_code_guard(&mut status_args, true, false, true, false, false),
+        CliAuthAction::RunDirect
+    );
+    assert_eq!(status_args, vec!["login", "--status"]);
+
+    let mut help_args = vec!["login".into(), "--help".into()];
+    assert_eq!(
+        apply_auth_code_guard(&mut help_args, true, false, true, false, false),
+        CliAuthAction::RunDirect
+    );
+    assert_eq!(help_args, vec!["login", "--help"]);
+
+    // 3. Interactive portable unauthenticated launch triggers PreLoginThenRun.
+    let mut interactive_args: Vec<String> = Vec::new();
+    assert_eq!(
+        apply_auth_code_guard(&mut interactive_args, true, false, true, false, true),
+        CliAuthAction::PreLoginThenRun {
+            login_args: vec!["--no-server".into(), "login".into(), "--no-browser".into(),],
+        }
+    );
+
+    // 4. Signed-in or non-TTY or non-interactive (`usage --json` / `-p`) or disabled toggle runs directly.
+    let mut signed_args: Vec<String> = Vec::new();
+    assert_eq!(
+        apply_auth_code_guard(&mut signed_args, true, false, true, true, true),
+        CliAuthAction::RunDirect
+    );
+    let mut usage_args = vec!["usage".into(), "--json".into()];
+    assert_eq!(
+        apply_auth_code_guard(&mut usage_args, true, false, true, false, true),
+        CliAuthAction::RunDirect
+    );
+    let mut disabled_login = vec!["login".into()];
+    assert_eq!(
+        apply_auth_code_guard(&mut disabled_login, false, false, true, false, true),
+        CliAuthAction::RunDirect
+    );
+    assert_eq!(disabled_login, vec!["login"]);
+    let mut allow_browser_login = vec!["login".into()];
+    assert_eq!(
+        apply_auth_code_guard(&mut allow_browser_login, true, true, true, false, true),
+        CliAuthAction::RunDirect
+    );
+    assert_eq!(allow_browser_login, vec!["login"]);
+
+    // 5. Live ag-cli.exe end-to-end check: default ON injects --no-browser; toggling setting OFF hot-applies.
+    let f = support::Fixture::new();
+    let root = f.root();
+    f.ok(
+        "UpdateSettings",
+        json!({"key": "modules.app", "value": false}),
+    );
+    f.ok(
+        "UpdateSettings",
+        json!({"key": "modules.langpack", "value": false}),
+    );
+    f.ok(
+        "UpdateSettings",
+        json!({"key": "portable.enabled", "value": true}),
+    );
+    let agy_dest = root.join("runtime/cli/agy.exe");
+    fs::create_dir_all(agy_dest.parent().unwrap()).unwrap();
+    fs::copy(fake_agy_exe(), &agy_dest).unwrap();
+    f.ok("StartProxy", json!({}));
+
+    let out_default = Command::new(shim_bin())
+        .args(["--ag-root", &root.to_string_lossy(), "login"])
+        .output()
+        .expect("run ag-cli login default");
+    assert_eq!(out_default.status.code(), Some(42));
+    let cap_default: Value = serde_json::from_slice(&out_default.stdout).unwrap();
+    assert_eq!(cap_default["args"], json!(["login", "--no-browser"]));
+
+    let out_override = Command::new(shim_bin())
+        .args([
+            "--ag-root",
+            &root.to_string_lossy(),
+            "--ag-allow-browser",
+            "login",
+        ])
+        .output()
+        .expect("run ag-cli --ag-allow-browser login");
+    assert_eq!(out_override.status.code(), Some(42));
+    let cap_override: Value = serde_json::from_slice(&out_override.stdout).unwrap();
+    assert_eq!(cap_override["args"], json!(["login"]));
+
+    // Toggle portable.cli_force_auth_code = false while proxy stays running -> immediate effect.
+    f.ok(
+        "UpdateSettings",
+        json!({"key": "portable.cli_force_auth_code", "value": false}),
+    );
+    let cli_info = f.ok("GetCliIntegration", json!({})).data.unwrap();
+    assert_eq!(cli_info["cli_force_auth_code"], false);
+    assert!(
+        !cli_info["login_command"]
+            .as_str()
+            .unwrap()
+            .contains("--no-browser")
+    );
+
+    let out_off = Command::new(shim_bin())
+        .args(["--ag-root", &root.to_string_lossy(), "login"])
+        .output()
+        .expect("run ag-cli login when disabled");
+    assert_eq!(out_off.status.code(), Some(42));
+    let cap_off: Value = serde_json::from_slice(&out_off.stdout).unwrap();
+    assert_eq!(cap_off["args"], json!(["login"]));
+
+    f.ok("StopProxy", json!({}));
+    f.clean();
+}

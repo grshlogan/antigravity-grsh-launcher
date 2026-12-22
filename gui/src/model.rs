@@ -385,6 +385,8 @@ pub struct CliIntegrationInfo {
     #[serde(default)]
     pub force_file_token_storage: bool,
     #[serde(default = "default_true")]
+    pub cli_force_auth_code: bool,
+    #[serde(default = "default_true")]
     pub app_module_enabled: bool,
     #[serde(default)]
     pub proxy_running: bool,

@@ -170,7 +170,14 @@ impl Context {
                 .zip(snapshot.as_ref())
                 .is_some_and(|(new, old)| {
                     new.settings.paths != old.settings.paths
-                        || new.settings.portable != old.settings.portable
+                        || new.settings.portable.enabled != old.settings.portable.enabled
+                        || new.settings.portable.home_dir != old.settings.portable.home_dir
+                        || new.settings.portable.force_file_token_storage
+                            != old.settings.portable.force_file_token_storage
+                        || new.settings.portable.preserve_dev_toolchains
+                            != old.settings.portable.preserve_dev_toolchains
+                        || new.settings.portable.inherit_git_config
+                            != old.settings.portable.inherit_git_config
                         || new.settings.proxy.firefox_port != old.settings.proxy.firefox_port
                         || new.settings.proxy.app_port != old.settings.proxy.app_port
                         || new.settings.proxy.controller_port != old.settings.proxy.controller_port
@@ -188,6 +195,7 @@ impl Context {
         let revision = selected.map(|v| v.revision.clone()).unwrap_or_default();
         if active && let Ok(new) = &requested {
             effective.modules = new.settings.modules.clone();
+            effective.portable.cli_force_auth_code = new.settings.portable.cli_force_auth_code;
             effective.monitor = new.settings.monitor.clone();
             effective.lifecycle = new.settings.lifecycle.clone();
             effective.integrity = new.settings.integrity.clone();

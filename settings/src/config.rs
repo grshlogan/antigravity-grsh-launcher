@@ -29,7 +29,8 @@ section!(Portable {
     home_dir: String = "data/antigravity-home".into(),
     force_file_token_storage: bool = true,
     preserve_dev_toolchains: bool = true,
-    inherit_git_config: bool = false
+    inherit_git_config: bool = false,
+    cli_force_auth_code: bool = true
 });
 section!(Modules {
     app: bool = true,

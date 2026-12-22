@@ -397,6 +397,7 @@ impl ControlPanelView {
                         "portable_enabled": true,
                         "portable_home_dir": "data/antigravity-home",
                         "force_file_token_storage": true,
+                        "cli_force_auth_code": true,
                         "app_module_enabled": true,
                         "proxy_running": true,
                         "cli_auth_state": "signed_in",

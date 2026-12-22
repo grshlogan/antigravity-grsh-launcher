@@ -17,9 +17,16 @@ pub struct ShimArgs {
     pub check: bool,
     pub no_server: bool,
     pub auto_start_proxy: bool,
+    pub allow_browser: bool,
     pub root_override: Option<PathBuf>,
     pub home_override: Option<PathBuf>,
     pub forward_args: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliAuthAction {
+    RunDirect,
+    PreLoginThenRun { login_args: Vec<String> },
 }
 
 pub fn ignore_console_ctrl_signals() -> bool {
@@ -34,7 +41,7 @@ pub fn ignore_console_ctrl_signals() -> bool {
 }
 
 pub fn shim_usage() -> &'static str {
-    "Usage: ag-cli.exe [--ag-help] [--ag-root <dir>] [--ag-home <dir>] [--ag-no-server] [--ag-auto-start-proxy] [--ag-check] [--] [agy args...]\n\
+    "Usage: ag-cli.exe [--ag-help] [--ag-root <dir>] [--ag-home <dir>] [--ag-no-server] [--ag-auto-start-proxy] [--ag-allow-browser] [--ag-check] [--] [agy args...]\n\
      Wrapper flags are parsed only before '--' or the first non-'--ag-*' argument.\n\
      All remaining arguments are forwarded verbatim to runtime/cli/agy.exe."
 }
@@ -59,6 +66,7 @@ pub fn parse_shim_args<I: IntoIterator<Item = String>>(
             "--ag-check" => parsed.check = true,
             "--ag-no-server" => parsed.no_server = true,
             "--ag-auto-start-proxy" => parsed.auto_start_proxy = true,
+            "--ag-allow-browser" => parsed.allow_browser = true,
             "--ag-root" => {
                 let value = iter
                     .next()
@@ -379,6 +387,140 @@ pub struct PreparedCliLaunch {
     pub portable_home: Option<PathBuf>,
     pub env_vars: Vec<(String, String)>,
     pub child_args: Vec<String>,
+    pub cli_force_auth_code: bool,
+    pub cli_token_file_present: bool,
+    pub auth_action: CliAuthAction,
+}
+
+fn flag_takes_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--add-dir"
+            | "--agent"
+            | "--conversation"
+            | "--effort"
+            | "--hub-port"
+            | "--input-format"
+            | "--json-schema"
+            | "--log-file"
+            | "--mode"
+            | "--model"
+            | "--output-format"
+            | "-p"
+            | "--print"
+            | "--print-timeout"
+            | "--project"
+            | "--prompt"
+            | "-i"
+            | "--prompt-interactive"
+            | "-r"
+            | "--resume"
+            | "--remote-agent"
+            | "--settings"
+    )
+}
+
+fn find_first_subcommand(args: &[String]) -> Option<(usize, &str)> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            return None;
+        }
+        if a.starts_with('-') {
+            if !a.contains('=') && flag_takes_value(a) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        return Some((i, a));
+    }
+    None
+}
+
+fn has_help_or_version_flag(args: &[String]) -> bool {
+    for a in args {
+        if a == "--" {
+            break;
+        }
+        if matches!(a.as_str(), "-h" | "--help" | "-V" | "--version") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_non_interactive_cli_invocation(args: &[String], subcmd: Option<&str>) -> bool {
+    if matches!(subcmd, Some("usage" | "acp")) {
+        return true;
+    }
+    for a in args {
+        if a == "--" {
+            break;
+        }
+        let s = a.as_str();
+        if matches!(
+            s,
+            "-p" | "--print" | "--prompt" | "--output-format" | "--input-format" | "--json-schema"
+        ) || s.starts_with("--print=")
+            || s.starts_with("--prompt=")
+            || s.starts_with("--output-format=")
+            || s.starts_with("--input-format=")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Applies the `portable.cli_force_auth_code` guard to `child_args`:
+/// - On `login` (excluding `--status` / `--help` / `-h`): injects `--no-browser` when enabled.
+/// - On interactive portable launch while unauthenticated: returns `PreLoginThenRun` with
+///   `["--no-server", "login", "--no-browser"]` so the user finishes auth-code login first
+///   instead of triggering a host default browser OAuth popup.
+pub fn apply_auth_code_guard(
+    child_args: &mut Vec<String>,
+    force_auth_code: bool,
+    allow_browser: bool,
+    portable_file_token_mode: bool,
+    cli_token_file_present: bool,
+    stdin_is_tty: bool,
+) -> CliAuthAction {
+    if !force_auth_code || allow_browser {
+        return CliAuthAction::RunDirect;
+    }
+    if has_help_or_version_flag(child_args) {
+        return CliAuthAction::RunDirect;
+    }
+    let subcmd = find_first_subcommand(child_args);
+    if let Some((idx, "login")) = subcmd {
+        let tail = &child_args[idx + 1..];
+        let skip_inject = tail
+            .iter()
+            .any(|a| matches!(a.as_str(), "--status" | "--no-browser" | "-h" | "--help"));
+        if !skip_inject {
+            child_args.insert(idx + 1, "--no-browser".into());
+        }
+        return CliAuthAction::RunDirect;
+    }
+    if matches!(
+        subcmd.map(|(_, s)| s),
+        Some("help" | "logout" | "changelog" | "update" | "install")
+    ) {
+        return CliAuthAction::RunDirect;
+    }
+    if portable_file_token_mode
+        && !cli_token_file_present
+        && stdin_is_tty
+        && !is_non_interactive_cli_invocation(child_args, subcmd.map(|(_, s)| s))
+    {
+        return CliAuthAction::PreLoginThenRun {
+            login_args: vec!["--no-server".into(), "login".into(), "--no-browser".into()],
+        };
+    }
+    CliAuthAction::RunDirect
 }
 
 fn is_proxy_ready(root: &Path, app_port: u16) -> bool {
@@ -418,9 +560,34 @@ pub fn prepare_cli_launch(
     auto_start_proxy: bool,
     forward_args: &[String],
 ) -> Result<PreparedCliLaunch> {
+    prepare_cli_launch_with_options(
+        root,
+        home_override,
+        no_server,
+        auto_start_proxy,
+        false,
+        false,
+        forward_args,
+    )
+}
+
+pub fn prepare_cli_launch_with_options(
+    root: &Path,
+    home_override: Option<&Path>,
+    no_server: bool,
+    auto_start_proxy: bool,
+    allow_browser: bool,
+    stdin_is_tty: bool,
+    forward_args: &[String],
+) -> Result<PreparedCliLaunch> {
     let root_abs = crate::absolute(root, ".")?;
     let loaded = crate::runtime_settings(&root_abs)?;
-    let settings = loaded.settings;
+    let mut settings = loaded.settings;
+    // Allow cli_force_auth_code changes in config.toml to take effect immediately
+    // without requiring a proxy core restart.
+    if let Ok(req) = crate::load(&root_abs) {
+        settings.portable.cli_force_auth_code = req.settings.portable.cli_force_auth_code;
+    }
 
     let cli_exe = resolve_cli_exe(&root_abs, &settings)?.ok_or_else(|| {
         ConfigError::new(
@@ -473,11 +640,25 @@ pub fn prepare_cli_launch(
         None
     };
 
-    let mut child_args = Vec::with_capacity(forward_args.len() + usize::from(no_server));
+    let mut child_args = Vec::with_capacity(forward_args.len() + usize::from(no_server) + 1);
     if no_server && !forward_args.iter().any(|a| a == "--no-server") {
         child_args.push("--no-server".into());
     }
     child_args.extend(forward_args.iter().cloned());
+
+    let portable_file_token_mode =
+        portable_home.is_some() && settings.portable.force_file_token_storage;
+    let cli_token_file_present = portable_home.as_deref().is_some_and(|h| {
+        settings.portable.force_file_token_storage && portable_cli_token_file_present(h)
+    });
+    let auth_action = apply_auth_code_guard(
+        &mut child_args,
+        settings.portable.cli_force_auth_code,
+        allow_browser,
+        portable_file_token_mode,
+        cli_token_file_present,
+        stdin_is_tty,
+    );
 
     Ok(PreparedCliLaunch {
         root: root_abs,
@@ -487,6 +668,9 @@ pub fn prepare_cli_launch(
         portable_home,
         env_vars,
         child_args,
+        cli_force_auth_code: settings.portable.cli_force_auth_code,
+        cli_token_file_present,
+        auth_action,
     })
 }
 
@@ -519,7 +703,10 @@ pub fn check_cli_environment(root: &Path, home_override: Option<&Path>) -> Value
             });
         }
     };
-    let settings = loaded.settings;
+    let mut settings = loaded.settings;
+    if let Ok(req) = crate::load(&root_abs) {
+        settings.portable.cli_force_auth_code = req.settings.portable.cli_force_auth_code;
+    }
     let resolved_cli = resolve_cli_exe(&root_abs, &settings).ok().flatten();
     let cli_present = resolved_cli.is_some();
     let cli_path = resolved_cli.or_else(|| owned_path(&root_abs, &settings.paths.cli).ok());
@@ -576,6 +763,7 @@ pub fn check_cli_environment(root: &Path, home_override: Option<&Path>) -> Value
         "portable_enabled": portable_home.is_some(),
         "portable_home_dir": portable_home.map(|p| p.to_string_lossy().into_owned()),
         "force_file_token_storage": settings.portable.force_file_token_storage,
+        "cli_force_auth_code": settings.portable.cli_force_auth_code,
         "cli_token_file_present": cli_token_file_present,
         "app_module_enabled": settings.modules.app,
         "error_code": error_code,

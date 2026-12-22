@@ -23,6 +23,8 @@ home_dir = "data/antigravity-home"
 force_file_token_storage = true
 preserve_dev_toolchains = true
 inherit_git_config = false
+# Default true: ag-cli.exe intercepts interactive/login auth and forces --no-browser auth-code flow.
+cli_force_auth_code = true
 
 [modules]
 # Core desktop workflow modules (app, langpack, usage) default to true; set app = false

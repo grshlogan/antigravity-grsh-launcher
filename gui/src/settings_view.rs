@@ -3510,6 +3510,19 @@ impl ControlPanelView {
                 }
             })),
         ))
+        .child(make_switch_row(
+            "switch-portable-cli-force-auth-code",
+            "CLI 拦截非授权码登录",
+            "默认开启；通过 ag-cli 启动或登录时自动改走授权码登录，避免意外弹出系统默认浏览器。关闭后允许弹出浏览器 OAuth。",
+            self.settings.draft.portable_cli_force_auth_code,
+            palette,
+            Box::new(cx.listener(|this, checked: &bool, _, cx| {
+                if !this.settings.is_busy() && !this.settings.is_read_blocked() {
+                    this.settings.draft.portable_cli_force_auth_code = *checked;
+                    cx.notify();
+                }
+            })),
+        ))
     }
 
     fn render_update_channel_card(

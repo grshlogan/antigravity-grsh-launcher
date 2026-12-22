@@ -322,6 +322,7 @@ pub struct SettingsDraft {
     pub portable_force_file_token_storage: bool,
     pub portable_preserve_dev_toolchains: bool,
     pub portable_inherit_git_config: bool,
+    pub portable_cli_force_auth_code: bool,
     // 2c. update & bootstrap
     pub update_auto_check: bool,
     pub update_check_interval_hours: String,
@@ -406,6 +407,7 @@ impl SettingsDraft {
             portable_force_file_token_storage: s.portable.force_file_token_storage,
             portable_preserve_dev_toolchains: s.portable.preserve_dev_toolchains,
             portable_inherit_git_config: s.portable.inherit_git_config,
+            portable_cli_force_auth_code: s.portable.cli_force_auth_code,
 
             update_auto_check: s.update.auto_check,
             update_check_interval_hours: s.update.check_interval_hours.to_string(),
@@ -591,6 +593,9 @@ impl SettingsDraft {
             .iter()
             .any(|k| k == "portable.preserve_dev_toolchains");
         let keep_pt_git = keep_keys.iter().any(|k| k == "portable.inherit_git_config");
+        let keep_pt_auth = keep_keys
+            .iter()
+            .any(|k| k == "portable.cli_force_auth_code");
         let keep_upd_auto = keep_keys.iter().any(|k| k == "update.auto_check");
         let keep_upd_mode = keep_keys.iter().any(|k| k == "update.network_mode");
         let keep_boot_mode = keep_keys.iter().any(|k| k == "bootstrap.network_mode");
@@ -612,6 +617,7 @@ impl SettingsDraft {
         let old_pt_tok = self.portable_force_file_token_storage;
         let old_pt_dev = self.portable_preserve_dev_toolchains;
         let old_pt_git = self.portable_inherit_git_config;
+        let old_pt_auth = self.portable_cli_force_auth_code;
         let old_upd_auto = self.update_auto_check;
         let old_upd_mode = self.update_network_mode.clone();
         let old_boot_mode = self.bootstrap_network_mode.clone();
@@ -673,6 +679,9 @@ impl SettingsDraft {
         }
         if keep_pt_git {
             self.portable_inherit_git_config = old_pt_git;
+        }
+        if keep_pt_auth {
+            self.portable_cli_force_auth_code = old_pt_auth;
         }
         if keep_upd_auto {
             self.update_auto_check = old_upd_auto;
@@ -2007,6 +2016,11 @@ pub fn diff_draft(base: &SettingsDraft, draft: &SettingsDraft) -> Vec<PendingEdi
             draft.portable_inherit_git_config,
         ),
         (
+            "portable.cli_force_auth_code",
+            base.portable_cli_force_auth_code,
+            draft.portable_cli_force_auth_code,
+        ),
+        (
             "update.auto_check",
             base.update_auto_check,
             draft.update_auto_check,
@@ -2619,6 +2633,7 @@ mod tests {
         let base = SettingsDraft::default();
         assert_eq!(base.path_cli, "runtime/cli/agy.exe");
         assert_eq!(base.portable_home_dir, "data/antigravity-home");
+        assert!(base.portable_cli_force_auth_code);
         assert_eq!(base.update_check_interval_hours, "6");
 
         let mut draft = base.clone();
@@ -2627,6 +2642,7 @@ mod tests {
         draft.module_firefox = true;
         draft.portable_enabled = true;
         draft.portable_inherit_git_config = true;
+        draft.portable_cli_force_auth_code = false;
         draft.update_auto_check = false;
         draft.update_check_interval_hours = "200".into();
         draft.update_network_mode = "proxy_only".into();
@@ -2649,6 +2665,7 @@ mod tests {
         assert_eq!(find("modules.firefox").value, Ok(json!(true)));
         assert_eq!(find("portable.enabled").value, Ok(json!(true)));
         assert_eq!(find("portable.inherit_git_config").value, Ok(json!(true)));
+        assert_eq!(find("portable.cli_force_auth_code").value, Ok(json!(false)));
         assert_eq!(find("update.auto_check").value, Ok(json!(false)));
         assert!(find("update.check_interval_hours").value.is_err());
         assert_eq!(find("update.network_mode").value, Ok(json!("proxy_only")));

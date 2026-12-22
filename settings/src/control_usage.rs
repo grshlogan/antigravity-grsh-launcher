@@ -2861,7 +2861,12 @@ impl Context {
             }
         };
         let shim_str = shim_path.to_string_lossy().into_owned();
-        let login_command = format!("\"{shim_str}\" --ag-no-server login --no-browser");
+        let cli_force_auth_code = self.effective.portable.cli_force_auth_code;
+        let login_command = if cli_force_auth_code {
+            format!("\"{shim_str}\" --ag-no-server login --no-browser")
+        } else {
+            format!("\"{shim_str}\" --ag-no-server login")
+        };
         let pebrel_command = format!("\"{shim_str}\"");
         Ok(json!({
             "shim_path": shim_str,
@@ -2871,6 +2876,7 @@ impl Context {
             "portable_enabled": portable_enabled,
             "portable_home_dir": portable_home.map(|p| p.to_string_lossy().into_owned()),
             "force_file_token_storage": force_file_token_storage,
+            "cli_force_auth_code": cli_force_auth_code,
             "app_module_enabled": self.effective.modules.app,
             "proxy_running": proxy_running,
             "cli_auth_state": cli_auth_state,
