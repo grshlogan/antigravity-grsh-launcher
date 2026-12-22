@@ -129,6 +129,12 @@ function Copy-FileAtomicVerified {
         [string]$BaseRoot = ''
     )
     $parent = [System.IO.Path]::GetDirectoryName($DestinationPath)
+    if (-not [string]::IsNullOrWhiteSpace($BaseRoot)) {
+        Assert-NoReparseChain -BaseRoot $BaseRoot -TargetPath $parent
+    }
+    elseif (Test-ReparsePoint -PathToCheck $parent) {
+        Fail-Script -ExitCode 3 -Code 'REPARSE_POINT_DETECTED' -Message ("Target directory is a reparse point: {0}" -f $parent)
+    }
     if (-not (Test-Path -LiteralPath $parent)) {
         New-Item -ItemType Directory -Path $parent -Force | Out-Null
     }
@@ -279,7 +285,9 @@ if ($hasBuiltAgCli) {
     }
 }
 if ((Test-Path -LiteralPath $TargetExe -PathType Leaf) -or ($hasBuiltAgCli -and (Test-Path -LiteralPath $TargetAgCli -PathType Leaf))) {
+    Assert-NoReparseChain -BaseRoot $ResolvedTargetRoot -TargetPath $backupDir
     New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+    Assert-NoReparseChain -BaseRoot $ResolvedTargetRoot -TargetPath $backupDir
     $backedUpFiles = @()
     if (Test-Path -LiteralPath $TargetExe -PathType Leaf) {
         $priorExeSha = Get-FileHashHex -FilePath $TargetExe

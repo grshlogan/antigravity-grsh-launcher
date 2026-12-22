@@ -2488,7 +2488,7 @@ impl Context {
                     return Err(ConfigError::new(
                         "CONFIG_INVALID",
                         "account_id",
-                        "独享时段 strictly 归属原账号，不允许跨账号转移。",
+                        "独享时段严格归属原账号，不允许跨账号转移。",
                     ));
                 }
                 let next_start_mode = query
@@ -2632,18 +2632,6 @@ impl Context {
                         "指定的本地账号档案不存在。",
                     ));
                 }
-                let target_id = query.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
-                let Some(idx) = ledger.solo_windows.iter().position(|w| {
-                    w.account_id == account_id
-                        && w.end_ms.is_none()
-                        && target_id.is_none_or(|id| w.id == id)
-                }) else {
-                    return Err(ConfigError::new(
-                        "USAGE_SOLO_WINDOW_NOT_FOUND",
-                        "account_id",
-                        "该账号当前没有正在进行的持续独享时段。",
-                    ));
-                };
                 let close_ms = resolve_optional_timestamp_ms(
                     query.end_ms,
                     query.end_iso.as_deref(),
@@ -2652,6 +2640,37 @@ impl Context {
                     local_offset,
                 )?
                 .unwrap_or_else(io::now_ms);
+                let target_id = query.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                let candidate = ledger
+                    .solo_windows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, w)| {
+                        w.account_id == account_id
+                            && target_id.is_none_or(|id| w.id == id)
+                            && w.start_ms < close_ms
+                            && w.end_ms.is_none_or(|e| close_ms < e)
+                    })
+                    .max_by_key(|(_, w)| w.start_ms)
+                    .or_else(|| {
+                        ledger
+                            .solo_windows
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, w)| {
+                                w.account_id == account_id
+                                    && w.end_ms.is_none()
+                                    && target_id.is_none_or(|id| w.id == id)
+                            })
+                            .max_by_key(|(_, w)| w.start_ms)
+                    });
+                let Some((idx, _)) = candidate else {
+                    return Err(ConfigError::new(
+                        "USAGE_SOLO_WINDOW_NOT_FOUND",
+                        "account_id",
+                        "该账号当前没有正在进行的独享时段。",
+                    ));
+                };
                 let start_ms = ledger.solo_windows[idx].start_ms;
                 let win_id = ledger.solo_windows[idx].id.clone();
                 if close_ms <= start_ms {
@@ -2773,7 +2792,7 @@ impl Context {
         ))
     }
 
-    fn resolve_cli_exe_path(&self) -> Result<Option<PathBuf>> {
+    pub(crate) fn resolve_cli_exe_path(&self) -> Result<Option<PathBuf>> {
         let configured = owned_path(&self.root, &self.effective.paths.cli)?;
         crate::profile::reject_reparse(&self.root, &configured)?;
         if configured.is_file() {

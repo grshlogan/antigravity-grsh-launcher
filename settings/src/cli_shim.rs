@@ -180,6 +180,49 @@ fn is_reparse_or_symlink(path: &Path) -> bool {
     false
 }
 
+fn lexical_absolute_home(explicit: &Path) -> Result<PathBuf> {
+    let raw = explicit.to_string_lossy();
+    if raw.trim().is_empty() || raw.chars().any(char::is_control) {
+        return Err(ConfigError::new(
+            "PATH_INVALID",
+            "portable.home_dir",
+            "指定的 --ag-home 路径无效。",
+        ));
+    }
+    let abs = std::path::absolute(explicit).map_err(|_| {
+        ConfigError::new(
+            "PATH_INVALID",
+            "portable.home_dir",
+            "指定的 --ag-home 路径无效。",
+        )
+    })?;
+    let mut normalized = PathBuf::new();
+    for part in abs.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    return Err(ConfigError::new(
+                        "PATH_INVALID",
+                        "portable.home_dir",
+                        "指定的 --ag-home 路径越过根目录。",
+                    ));
+                }
+            }
+            std::path::Component::CurDir => {}
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    Ok(normalized)
+}
+
+fn resolve_explicit_home(explicit: &Path) -> Result<PathBuf> {
+    let lexical = lexical_absolute_home(explicit)?;
+    reject_reparse_ancestors(&lexical)?;
+    let canonical = crate::absolute(&lexical, ".")?;
+    reject_reparse_ancestors(&canonical)?;
+    Ok(canonical)
+}
+
 fn reject_reparse_ancestors(path: &Path) -> Result<()> {
     for ancestor in path.ancestors() {
         if is_reparse_or_symlink(ancestor) {
@@ -387,6 +430,12 @@ pub fn prepare_cli_launch(
         )
     })?;
 
+    let explicit_home_abs = if let Some(explicit_home) = home_override {
+        Some(resolve_explicit_home(explicit_home)?)
+    } else {
+        None
+    };
+
     let app_port = settings.proxy.app_port;
     if !is_proxy_ready(&root_abs, app_port) {
         if auto_start_proxy {
@@ -411,8 +460,7 @@ pub fn prepare_cli_launch(
     }
 
     let mut env_vars = build_proxy_env_vars(app_port);
-    let portable_home = if let Some(explicit_home) = home_override {
-        let home_abs = crate::absolute(explicit_home, ".")?;
+    let portable_home = if let Some(home_abs) = explicit_home_abs {
         ensure_portable_dir_tree(None, &home_abs)?;
         env_vars.extend(build_portable_env_vars(&home_abs, &settings));
         Some(home_abs)
@@ -479,20 +527,15 @@ pub fn check_cli_environment(root: &Path, home_override: Option<&Path>) -> Value
     let proxy_running = is_proxy_ready(&root_abs, app_port);
 
     let (portable_home, home_error) = if let Some(explicit) = home_override {
-        match crate::absolute(explicit, ".") {
-            Ok(p) => {
-                if reject_reparse_ancestors(&p).is_err() {
-                    (
-                        None,
-                        Some((
-                            "PATH_REPARSE",
-                            "指定的 --ag-home 或其父目录不能是符号链接或重解析点。",
-                        )),
-                    )
-                } else {
-                    (Some(p), None)
-                }
-            }
+        match resolve_explicit_home(explicit) {
+            Ok(p) => (Some(p), None),
+            Err(err) if err.code == "PATH_REPARSE" => (
+                None,
+                Some((
+                    "PATH_REPARSE",
+                    "指定的 --ag-home 或其父目录不能是符号链接或重解析点。",
+                )),
+            ),
             Err(_) => (None, Some(("PATH_INVALID", "指定的 --ag-home 路径无效。"))),
         }
     } else if settings.portable.enabled {

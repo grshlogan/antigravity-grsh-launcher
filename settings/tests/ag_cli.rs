@@ -341,3 +341,134 @@ fn ag_cli_live_proxy_forwards_cwd_stdin_args_env_and_exact_exit_code() {
             .ends_with(r"data\antigravity-home\.agy-desktop-host")
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn ag_cli_rejects_ntfs_junction_ag_home_in_check_and_live_launch() {
+    use std::os::windows::process::CommandExt;
+
+    let f = support::Fixture::new();
+    let root = f.root();
+    f.ok(
+        "UpdateSettings",
+        json!({"key": "modules.app", "value": false}),
+    );
+    f.ok(
+        "UpdateSettings",
+        json!({"key": "modules.langpack", "value": false}),
+    );
+    f.ok(
+        "UpdateSettings",
+        json!({"key": "portable.enabled", "value": true}),
+    );
+    f.ok(
+        "UpdateSettings",
+        json!({"key": "portable.home_dir", "value": "data/antigravity-home"}),
+    );
+    f.ok(
+        "UpdateSettings",
+        json!({"key": "portable.force_file_token_storage", "value": true}),
+    );
+
+    let agy_dest = root.join("runtime/cli/agy.exe");
+    fs::create_dir_all(agy_dest.parent().unwrap()).unwrap();
+    fs::copy(fake_agy_exe(), &agy_dest).unwrap();
+
+    let junc_base = tempfile::tempdir().unwrap();
+    let junc_target = junc_base.path().join("junc-target");
+    let junc_link = junc_base.path().join("junc-link");
+    fs::create_dir_all(&junc_target).unwrap();
+
+    let mklink = Command::new("cmd.exe")
+        .args(["/C", "mklink", "/J"])
+        .arg(&junc_link)
+        .arg(&junc_target)
+        .creation_flags(0x08000000)
+        .output()
+        .expect("run cmd mklink /J");
+    assert!(
+        mklink.status.success(),
+        "mklink /J failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&mklink.stdout),
+        String::from_utf8_lossy(&mklink.stderr)
+    );
+
+    let nested_home = junc_link.join("nested-home");
+    f.ok("StartProxy", json!({}));
+
+    let run_check = |home_arg: &str, cwd: Option<&std::path::Path>| {
+        let mut cmd = Command::new(shim_bin());
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        let out = cmd
+            .args([
+                "--ag-root",
+                &root.to_string_lossy(),
+                "--ag-home",
+                home_arg,
+                "--ag-check",
+            ])
+            .output()
+            .expect("run ag-cli --ag-check with junction home");
+        assert_ne!(
+            out.status.code(),
+            Some(0),
+            "--ag-check must fail closed for junction home {home_arg}"
+        );
+        let parsed: Value =
+            serde_json::from_slice(&out.stdout).expect("valid JSON from --ag-check");
+        assert_eq!(parsed["ok"], false, "parsed={parsed}");
+        assert_eq!(parsed["error_code"], "PATH_REPARSE", "parsed={parsed}");
+    };
+
+    run_check(&junc_link.to_string_lossy(), None);
+    run_check(&nested_home.to_string_lossy(), None);
+    run_check(r".\junc-link", Some(junc_base.path()));
+    run_check(r".\junc-link\nested-home", Some(junc_base.path()));
+
+    let run_launch = |home_arg: &str, cwd: Option<&std::path::Path>| {
+        let mut cmd = Command::new(shim_bin());
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        let out = cmd
+            .args([
+                "--ag-root",
+                &root.to_string_lossy(),
+                "--ag-home",
+                home_arg,
+                "usage",
+            ])
+            .output()
+            .expect("run ag-cli with junction home");
+        assert_ne!(
+            out.status.code(),
+            Some(0),
+            "launch must fail closed for junction home {home_arg}"
+        );
+        assert_ne!(
+            out.status.code(),
+            Some(42),
+            "mock agy.exe must NOT be spawned for junction home {home_arg}"
+        );
+        let stderr_text = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr_text.contains("PATH_REPARSE"),
+            "expected PATH_REPARSE in stderr for {home_arg}, got: {stderr_text}"
+        );
+    };
+
+    run_launch(&junc_link.to_string_lossy(), None);
+    run_launch(&nested_home.to_string_lossy(), None);
+    run_launch(r".\junc-link", Some(junc_base.path()));
+
+    f.ok("StopProxy", json!({}));
+    f.clean();
+
+    let entries: Vec<_> = fs::read_dir(&junc_target).unwrap().collect();
+    assert!(
+        entries.is_empty(),
+        "junction target must remain completely empty, found: {entries:?}"
+    );
+}

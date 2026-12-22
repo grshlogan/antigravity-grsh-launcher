@@ -1471,6 +1471,31 @@ fn detect_solo_anomalies_and_exclusions(
     let mut excluded_pairs: HashSet<(String, String)> = HashSet::new();
     let mut seen_alert_keys: HashSet<(String, String, String, u64, u64)> = HashSet::new();
 
+    if !ledger
+        .solo_windows
+        .iter()
+        .any(|sw| sw.account_id == target_account_id && sw.start_ms < sw.end_ms.unwrap_or(u64::MAX))
+    {
+        return (alerts, excluded_pairs);
+    }
+
+    let mut cached_series = Vec::new();
+    for window in ["5h", "weekly"] {
+        let Some(window_duration) = window_duration_ms(window) else {
+            continue;
+        };
+        let threshold = if window == "weekly" { 2.0 } else { 3.0 };
+        for bucket in ["gemini", "3p"] {
+            let series = sorted_cli_series(ledger, target_account_id, window, bucket);
+            if series.len() >= 2 {
+                cached_series.push((window, bucket, window_duration, threshold, series));
+            }
+        }
+    }
+    if cached_series.is_empty() {
+        return (alerts, excluded_pairs);
+    }
+
     for sw in &ledger.solo_windows {
         if sw.account_id != target_account_id {
             continue;
@@ -1479,78 +1504,71 @@ fn detect_solo_anomalies_and_exclusions(
         if sw.start_ms >= sw_end {
             continue;
         }
-        for window in ["5h", "weekly"] {
-            let Some(window_duration) = window_duration_ms(window) else {
+        for &(window, bucket, window_duration, threshold, ref series) in &cached_series {
+            let inside: Vec<&UsageQuotaSnapshot> = series
+                .iter()
+                .map(|(_, s)| *s)
+                .filter(|s| s.recorded_at_ms >= sw.start_ms && s.recorded_at_ms <= sw_end)
+                .collect();
+            if inside.len() < 2 {
                 continue;
-            };
-            let threshold = if window == "weekly" { 2.0 } else { 3.0 };
-            for bucket in ["gemini", "3p"] {
-                let series = sorted_cli_series(ledger, target_account_id, window, bucket);
-                let inside: Vec<&UsageQuotaSnapshot> = series
-                    .iter()
-                    .map(|(_, s)| *s)
-                    .filter(|s| s.recorded_at_ms >= sw.start_ms && s.recorded_at_ms <= sw_end)
-                    .collect();
-                if inside.len() < 2 {
+            }
+            for pair in inside.windows(2) {
+                let prev = pair[0];
+                let curr = pair[1];
+                if curr.recorded_at_ms.saturating_sub(prev.recorded_at_ms) > window_duration {
                     continue;
                 }
-                for pair in inside.windows(2) {
-                    let prev = pair[0];
-                    let curr = pair[1];
-                    if curr.recorded_at_ms.saturating_sub(prev.recorded_at_ms) > window_duration {
-                        continue;
-                    }
-                    if !same_reset_cycle(
-                        prev.reset_time_iso.as_deref(),
-                        curr.reset_time_iso.as_deref(),
-                    ) || is_refill_jump(
-                        prev.remaining_pct,
-                        curr.remaining_pct,
-                        prev.reset_time_iso.as_deref(),
-                        curr.reset_time_iso.as_deref(),
-                    ) {
-                        continue;
-                    }
-                    let drop_pct = prev.remaining_pct - curr.remaining_pct;
-                    if drop_pct < threshold {
-                        continue;
-                    }
-                    let (Some(prev_bl), Some(curr_bl)) = (
-                        ledger.snapshot_baselines.get(&prev.id),
-                        ledger.snapshot_baselines.get(&curr.id),
-                    ) else {
-                        continue;
-                    };
-                    let (prev_cost, prev_tokens) = prev_bl.pool_cost_and_tokens(bucket);
-                    let (curr_cost, curr_tokens) = curr_bl.pool_cost_and_tokens(bucket);
-                    let delta_cost = (curr_cost - prev_cost).max(0.0);
-                    let delta_tokens = curr_tokens.saturating_sub(prev_tokens);
-                    if delta_tokens < 1_000 && delta_cost < 0.01 {
-                        excluded_pairs.insert((prev.id.clone(), curr.id.clone()));
-                        let key = (
-                            sw.id.clone(),
-                            bucket.to_owned(),
-                            window.to_owned(),
-                            prev.recorded_at_ms,
-                            curr.recorded_at_ms,
-                        );
-                        if seen_alert_keys.insert(key) {
-                            let rounded_drop = round1(drop_pct);
-                            let rounded_cost = round2(delta_cost);
-                            alerts.push(SoloAnomalyAlert {
-                                window_id: sw.id.clone(),
-                                bucket: bucket.to_owned(),
-                                window: window.to_owned(),
-                                start_ms: prev.recorded_at_ms,
-                                end_ms: curr.recorded_at_ms,
-                                quota_drop_pct: rounded_drop,
-                                local_tokens: delta_tokens,
-                                local_cost_usd: rounded_cost,
-                                message: format!(
-                                    "独享时段 ({bucket}/{window}) 官方剩余额度下降 {rounded_drop:.1}%，但本机仅记录 {delta_tokens} tokens / ${rounded_cost:.2}；已疑似存在其他设备/他人消耗并从 WLS 标定中剔除。"
-                                ),
-                            });
-                        }
+                if !same_reset_cycle(
+                    prev.reset_time_iso.as_deref(),
+                    curr.reset_time_iso.as_deref(),
+                ) || is_refill_jump(
+                    prev.remaining_pct,
+                    curr.remaining_pct,
+                    prev.reset_time_iso.as_deref(),
+                    curr.reset_time_iso.as_deref(),
+                ) {
+                    continue;
+                }
+                let drop_pct = prev.remaining_pct - curr.remaining_pct;
+                if drop_pct < threshold {
+                    continue;
+                }
+                let (Some(prev_bl), Some(curr_bl)) = (
+                    ledger.snapshot_baselines.get(&prev.id),
+                    ledger.snapshot_baselines.get(&curr.id),
+                ) else {
+                    continue;
+                };
+                let (prev_cost, prev_tokens) = prev_bl.pool_cost_and_tokens(bucket);
+                let (curr_cost, curr_tokens) = curr_bl.pool_cost_and_tokens(bucket);
+                let delta_cost = (curr_cost - prev_cost).max(0.0);
+                let delta_tokens = curr_tokens.saturating_sub(prev_tokens);
+                if delta_tokens < 1_000 && delta_cost < 0.01 {
+                    excluded_pairs.insert((prev.id.clone(), curr.id.clone()));
+                    let key = (
+                        sw.id.clone(),
+                        bucket.to_owned(),
+                        window.to_owned(),
+                        prev.recorded_at_ms,
+                        curr.recorded_at_ms,
+                    );
+                    if seen_alert_keys.insert(key) {
+                        let rounded_drop = round1(drop_pct);
+                        let rounded_cost = round2(delta_cost);
+                        alerts.push(SoloAnomalyAlert {
+                            window_id: sw.id.clone(),
+                            bucket: bucket.to_owned(),
+                            window: window.to_owned(),
+                            start_ms: prev.recorded_at_ms,
+                            end_ms: curr.recorded_at_ms,
+                            quota_drop_pct: rounded_drop,
+                            local_tokens: delta_tokens,
+                            local_cost_usd: rounded_cost,
+                            message: format!(
+                                "独享时段 ({bucket}/{window}) 官方剩余额度下降 {rounded_drop:.1}%，但本机仅记录 {delta_tokens} tokens / ${rounded_cost:.2}；已疑似存在其他设备/他人消耗并从 WLS 标定中剔除。"
+                            ),
+                        });
                     }
                 }
             }

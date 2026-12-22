@@ -890,13 +890,15 @@ impl SlotSwapGuard {
 
 impl Drop for SlotSwapGuard {
     fn drop(&mut self) {
-        if !self.committed
-            && let Some(backup) = self.backup_dir.take()
-        {
-            if self.slot_dir.exists() {
+        if !self.committed {
+            if let Some(backup) = self.backup_dir.take() {
+                if self.slot_dir.exists() {
+                    let _ = fs::remove_dir_all(&self.slot_dir);
+                }
+                let _ = fs::rename(&backup, &self.slot_dir);
+            } else if self.slot_dir.exists() {
                 let _ = fs::remove_dir_all(&self.slot_dir);
             }
-            let _ = fs::rename(&backup, &self.slot_dir);
         }
     }
 }
@@ -1746,8 +1748,8 @@ pub fn install_runtime_component(
 
     let _ = fs::remove_file(&part_path);
     let deployed_files = run_post_install_hook(root, settings, &manifest, comp, &slot_dir)?;
-    swap_guard.commit();
     let actual_sha256 = hash_file(&installed_entry)?;
+    swap_guard.commit();
     let checksum_matched = comp
         .binary_sha256
         .as_deref()
@@ -1975,8 +1977,8 @@ pub fn import_runtime_component(
     };
 
     let deployed_files = run_post_install_hook(root, settings, &manifest, comp, &slot_dir)?;
-    swap_guard.commit();
     let actual_sha256 = hash_file(&installed_entry)?;
+    swap_guard.commit();
     let checksum_matched = comp
         .binary_sha256
         .as_deref()
@@ -2003,4 +2005,42 @@ pub fn import_runtime_component(
         "deployed_files": deployed_files,
         "warnings": warnings
     }))
+}
+
+#[cfg(test)]
+mod r03_slot_swap_tests {
+    use super::*;
+
+    #[test]
+    fn slot_swap_guard_removes_newly_created_slot_on_uncommitted_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let slot_dir = dir.path().join("new-slot");
+        fs::create_dir_all(&slot_dir).unwrap();
+        fs::write(slot_dir.join("marker.txt"), b"partial").unwrap();
+
+        {
+            let _guard = SlotSwapGuard {
+                slot_dir: slot_dir.clone(),
+                backup_dir: None,
+                committed: false,
+            };
+        }
+        assert!(
+            !slot_dir.exists(),
+            "uncommitted SlotSwapGuard without backup must remove newly created slot_dir"
+        );
+    }
+
+    #[test]
+    fn slot_swap_guard_noop_preserves_slot_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let slot_dir = dir.path().join("existing-slot");
+        fs::create_dir_all(&slot_dir).unwrap();
+        fs::write(slot_dir.join("marker.txt"), b"keep").unwrap();
+
+        {
+            let _guard = SlotSwapGuard::noop(&slot_dir);
+        }
+        assert!(slot_dir.join("marker.txt").is_file());
+    }
 }

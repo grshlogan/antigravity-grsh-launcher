@@ -7423,3 +7423,163 @@ fn b06_probe_quota_cli_not_signed_in_returns_dedicated_code_without_canary_cache
         "canary cache must NOT be written on unauthenticated early exit"
     );
 }
+
+#[test]
+fn r03_f03_status_cli_ready_recognizes_legacy_cli_path() {
+    let (dir, _) = setup_root();
+    let root = dir.path();
+    let mut s = Settings::default();
+    s.modules.app = false;
+    s.paths.cli = "runtime/cli/agy.exe".into();
+    fs::write(
+        root.join("config.toml"),
+        toml::to_string_pretty(&s).unwrap(),
+    )
+    .unwrap();
+
+    // Absent everywhere -> both Status.cli_ready and GetCliIntegration.cli_present are false.
+    let st_missing = execute_action(root, "Status", json!({}));
+    assert!(st_missing.ok);
+    assert_eq!(st_missing.status.unwrap()["cli_ready"], false);
+    let integ_missing = execute_action(root, "GetCliIntegration", json!({}));
+    assert!(integ_missing.ok);
+    assert_eq!(integ_missing.data.unwrap()["cli_present"], false);
+
+    // Present only at legacy cli/agy.exe -> both must report true.
+    let legacy_cli = root.join("cli/agy.exe");
+    fs::create_dir_all(legacy_cli.parent().unwrap()).unwrap();
+    fs::write(&legacy_cli, b"legacy-cli-stub").unwrap();
+
+    let st_legacy = execute_action(root, "Status", json!({}));
+    assert!(st_legacy.ok);
+    assert_eq!(st_legacy.status.unwrap()["cli_ready"], true);
+    let integ_legacy = execute_action(root, "GetCliIntegration", json!({}));
+    assert!(integ_legacy.ok);
+    assert_eq!(integ_legacy.data.unwrap()["cli_present"], true);
+}
+
+#[test]
+fn r03_f04_close_active_closes_active_bounded_solo_window_and_validates_bounds() {
+    let (dir, _) = setup_root();
+    let root = dir.path();
+    let mut s = Settings::default();
+    s.usage.accounts = vec![UsageAccount {
+        id: "solo-bounded".into(),
+        label: "Solo Bounded".into(),
+        tier: "ultra".into(),
+        is_family_pool: true,
+        share_budget_pct: 50.0,
+        auto_match_fingerprint: String::new(),
+        manual_weekly_pool_usd: None,
+    }];
+    fs::write(
+        root.join("config.toml"),
+        toml::to_string_pretty(&s).unwrap(),
+    )
+    .unwrap();
+
+    let now = io::now_ms();
+    let start_ms = now - 3_600_000;
+    let future_end_ms = now + 7_200_000;
+    let add_resp = execute_action(
+        root,
+        "SetUsageSoloWindow",
+        json!({
+            "op": "add",
+            "account_id": "solo-bounded",
+            "start_ms": start_ms,
+            "end_ms": future_end_ms,
+            "note": "bounded active"
+        }),
+    );
+    assert!(add_resp.ok, "add failed: {:?}", add_resp.error);
+
+    let ledger_before = execute_action(root, "GetUsageLedger", json!({}));
+    assert!(ledger_before.ok);
+    let data_before = ledger_before.data.unwrap();
+    let acc_before = data_before["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "solo-bounded")
+        .unwrap();
+    assert_eq!(acc_before["is_currently_solo"], true);
+    let active_id = acc_before["active_solo_window_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Closing the active bounded window explicitly at `close_ms` inside (start, future_end).
+    let close_ms = now;
+    let close_resp = execute_action(
+        root,
+        "SetUsageSoloWindow",
+        json!({
+            "op": "close_active",
+            "account_id": "solo-bounded",
+            "end_ms": close_ms,
+            "note": "closed early"
+        }),
+    );
+    assert!(close_resp.ok, "close_active failed: {:?}", close_resp.error);
+    let data_after = close_resp.data.unwrap();
+    let acc_after = data_after["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "solo-bounded")
+        .unwrap();
+    assert_eq!(acc_after["is_currently_solo"], false);
+    assert!(acc_after["active_solo_window_id"].is_null());
+    let win_after = data_after["solo_windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == active_id)
+        .unwrap();
+    assert_eq!(win_after["end_ms"].as_u64(), Some(close_ms));
+    assert_eq!(win_after["note"], "closed early");
+
+    // Calling close_active again when no window is active must return USAGE_SOLO_WINDOW_NOT_FOUND.
+    let close_again = execute_action(
+        root,
+        "SetUsageSoloWindow",
+        json!({
+            "op": "close_active",
+            "account_id": "solo-bounded"
+        }),
+    );
+    assert!(!close_again.ok);
+    assert_eq!(
+        close_again.error.unwrap().code,
+        "USAGE_SOLO_WINDOW_NOT_FOUND"
+    );
+
+    // Unbounded window with explicit end_ms <= start_ms must still return CONFIG_INVALID.
+    let add_unbounded = execute_action(
+        root,
+        "SetUsageSoloWindow",
+        json!({
+            "op": "add",
+            "account_id": "solo-bounded",
+            "start_ms": future_end_ms + 60_000,
+            "unbounded": true
+        }),
+    );
+    assert!(
+        add_unbounded.ok,
+        "add unbounded failed: {:?}",
+        add_unbounded.error
+    );
+    let invalid_close = execute_action(
+        root,
+        "SetUsageSoloWindow",
+        json!({
+            "op": "close_active",
+            "account_id": "solo-bounded",
+            "end_ms": future_end_ms
+        }),
+    );
+    assert!(!invalid_close.ok);
+    assert_eq!(invalid_close.error.unwrap().code, "CONFIG_INVALID");
+}

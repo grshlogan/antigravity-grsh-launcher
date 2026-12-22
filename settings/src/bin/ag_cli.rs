@@ -51,7 +51,9 @@ fn main() {
         }
     };
 
-    let _ = cli_shim::ignore_console_ctrl_signals();
+    if !cli_shim::ignore_console_ctrl_signals() {
+        eprintln!("[CTRL_HANDLER_WARN] 无法注册控制台中断处理程序，Ctrl+C 行为可能受限。");
+    }
 
     let mut cmd = Command::new(&plan.cli_exe);
     cmd.args(&plan.child_args)

@@ -727,11 +727,7 @@ impl Context {
             "firefox_selected_profile_valid":selected_valid,"firefox_profile_issues":issues,"proxy_ports":ports
         });
         status["app_module_enabled"] = json!(self.effective.modules.app);
-        status["cli_ready"] = json!(
-            Path::new(&self.effective.paths.cli).is_file()
-                || (self.effective.paths.cli.ends_with("runtime/cli/agy.exe")
-                    && self.root.join("cli/agy.exe").is_file())
-        );
+        status["cli_ready"] = json!(self.resolve_cli_exe_path().ok().flatten().is_some());
         let active_proxy_profile_id = empty(active.as_ref(), "id");
         let active_proxy_profile_name = self
             .proxy_profile(&active_proxy_profile_id)

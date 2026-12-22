@@ -25,7 +25,8 @@ preserve_dev_toolchains = true
 inherit_git_config = false
 
 [modules]
-# Optional modules stay off by default for minimal open-source deployments.
+# Core desktop workflow modules (app, langpack, usage) default to true; set app = false
+# for Pure CLI mode. Optional companion modules (hotspot, firefox) stay off by default.
 app = true
 hotspot = false
 firefox = false
