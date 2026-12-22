@@ -9,7 +9,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const CLI_OAUTH_TOKEN_REL: &str = ".gemini/antigravity-oauth-token-unified";
+pub const CLI_OAUTH_TOKEN_REL: &str = ".gemini/antigravity-cli/antigravity-oauth-token-unified";
+pub const CLI_OAUTH_TOKEN_LEGACY_REL: &str = ".gemini/antigravity-oauth-token-unified";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ShimArgs {
@@ -157,18 +158,26 @@ pub fn resolve_launcher_root(
     crate::absolute(&exe_dir, ".")
 }
 
-/// Checks metadata ONLY (`is_file() && len() > 0`) of `<portable_home>/.gemini/antigravity-oauth-token-unified`.
-/// Rejects symlinks/reparse points and NEVER opens or reads token bytes.
+/// Checks metadata ONLY (`is_file() && len() > 0`) of the portable CLI unified OAuth token file:
+/// primary `<portable_home>/.gemini/antigravity-cli/antigravity-oauth-token-unified` (written by agy CLI),
+/// with fallback `<portable_home>/.gemini/antigravity-oauth-token-unified`.
+/// Rejects symlinks/reparse points on every traversed segment and NEVER opens or reads token bytes.
 pub fn portable_cli_token_file_present(portable_home: &Path) -> bool {
     let gemini = portable_home.join(".gemini");
-    let token_path = gemini.join("antigravity-oauth-token-unified");
-    if is_reparse_or_symlink(portable_home)
-        || is_reparse_or_symlink(&gemini)
-        || is_reparse_or_symlink(&token_path)
-    {
+    if is_reparse_or_symlink(portable_home) || is_reparse_or_symlink(&gemini) {
         return false;
     }
-    fs::symlink_metadata(&token_path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    let cli_dir = gemini.join("antigravity-cli");
+    let primary = cli_dir.join("antigravity-oauth-token-unified");
+    if !is_reparse_or_symlink(&cli_dir)
+        && !is_reparse_or_symlink(&primary)
+        && fs::symlink_metadata(&primary).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    {
+        return true;
+    }
+    let legacy = gemini.join("antigravity-oauth-token-unified");
+    !is_reparse_or_symlink(&legacy)
+        && fs::symlink_metadata(&legacy).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
 }
 
 fn is_reparse_or_symlink(path: &Path) -> bool {

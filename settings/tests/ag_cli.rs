@@ -607,4 +607,18 @@ fn cli_auth_code_guard_rules_and_live_login_injection() {
 
     f.ok("StopProxy", json!({}));
     f.clean();
+
+    // 6. Verify portable_cli_token_file_present recognizes primary .gemini/antigravity-cli/antigravity-oauth-token-unified.
+    let tmp_home = tempfile::tempdir().unwrap();
+    assert!(!ag_settings::cli_shim::portable_cli_token_file_present(
+        tmp_home.path()
+    ));
+    let cli_tok = tmp_home
+        .path()
+        .join(".gemini/antigravity-cli/antigravity-oauth-token-unified");
+    fs::create_dir_all(cli_tok.parent().unwrap()).unwrap();
+    fs::write(&cli_tok, b"{}").unwrap();
+    assert!(ag_settings::cli_shim::portable_cli_token_file_present(
+        tmp_home.path()
+    ));
 }
