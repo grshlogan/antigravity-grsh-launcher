@@ -51,8 +51,8 @@ fn main() {
             format!(
                 r#"1 ICON "{icon}"
 1 VERSIONINFO
-FILEVERSION 0,8,0,0
-PRODUCTVERSION 0,8,0,0
+FILEVERSION 0,8,1,0
+PRODUCTVERSION 0,8,1,0
 FILETYPE 1
 BEGIN
  BLOCK "StringFileInfo"
@@ -60,9 +60,9 @@ BEGIN
   BLOCK "040904b0"
   BEGIN
    VALUE "FileDescription", "Antigravity isolated network panel\0"
-   VALUE "FileVersion", "0.8.0\0"
+   VALUE "FileVersion", "0.8.1\0"
    VALUE "ProductName", "Antigravity Control\0"
-   VALUE "ProductVersion", "0.8.0\0"
+   VALUE "ProductVersion", "0.8.1\0"
   END
  END
  BLOCK "VarFileInfo"

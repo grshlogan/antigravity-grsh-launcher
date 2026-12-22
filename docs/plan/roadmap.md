@@ -1,6 +1,6 @@
 # Project Roadmap
 
-Status: `in_progress` (`v0.8.0` delivered and verified in Git; offline workstation cutover and `v0.8.1+` backlog next). Maintainer: `A001`; module owners: `A002` (`gui/`) and `A003` (`settings/`, `script/`, `tools/`); final acceptor: user. This document consolidates the completed documentation-bootstrap plan, the App deployment closure plan, the completed `v0.8.0` runtime/data separation milestone, and the `v0.8.1+` backlog. It does not grant new host-network or account authorization.
+Status: `in_progress` (`v0.8.1` delivered and verified in Git with `A001-Review-R04 PASS` + live portable dual-client validation; `v0.8.2+` backlog next). Maintainer: `A001`; module owners: `A002` (`gui/`) and `A003` (`settings/`, `script/`, `tools/`); final acceptor: user. This document consolidates the completed documentation-bootstrap plan, the App deployment closure plan, the completed `v0.8.0`–`v0.8.1` milestones, and the `v0.8.2+` backlog. It does not grant new host-network or account authorization.
 
 ## 1. Completed Foundation: Documentation Architecture
 
@@ -56,11 +56,16 @@ Informed by [portable-home-analysis.md](../research/portable-home-analysis.md), 
 4. **Update checker & official component bootstrap**: Hardcoded `grshlogan/antigravity-grsh-launcher` GitHub Releases check + standalone `UpdateNotesWindow`, plus `runtime-manifest.json` SHA-256 verified download & local offline import (`63` Actions total).
 5. **Open-source font & repo hygiene**: Replaced proprietary `HarmonyOS Sans SC` with `be5invis/Sarasa-Gothic v1.0.44` (`SIL OFL 1.1`, `OFL-Sarasa.txt`) while keeping `--no-default-features` lightweight builds working cleanly.
 
-## 4. Planned Next Milestone: `v0.8.1+` Backlog (`planned`)
+## 4. Delivered Milestone: `v0.8.1` Pure CLI Mode, `ag-cli.exe` & Per-Account Solo Timelines (`verified`, `A001-Review-R04 PASS`)
 
-1. **Per-account independent solo timeline**: Strictly one timeline per `account_id` (never shared across accounts); solo start anchored at fingerprint zero-point or flexible ISO timestamp; end unbounded (ongoing solo) or exact ISO timestamp; shared-mode editable weekly equivalent API USD reference (default `$2,400/week` for Ultra 20x) separated from solo-calibrated WLS reverse-calculation; zero-usage quota-drop anomaly alerts during solo intervals.
-2. **Guided host-to-portable `.gemini` copy-only wizard**: Strict idle-process/WAL gate, credential-excluding allowlist copy (host untouched as rollback), SHA-256 + SQLite integrity check, and atomic `[portable].enabled` switch (after live portable dual-client OAuth verification).
-3. **`A001-Review-R02` non-blocking polish items**: `R02-N01`–`R02-N05` and `R02-N07`–`R02-N09` recorded in [v0.8.0.md](../release/v0.8.0.md).
+1. **Pure CLI Mode & `ag-cli.exe` CUI Shim (`B06` + `B07`)**: Added `[modules].app` Pure CLI mode, companion Windows Console shim `ag-cli.exe` (fail-closed proxy, shared `data/antigravity-home/`, `--ag-home` lexical reparse guard, ConPTY/TTY/Ctrl+C passthrough for Pebrel and external terminals), `GetCliIntegration` (64th Action), `QUOTA_CLI_NOT_SIGNED_IN`, and live-toggleable `portable.cli_force_auth_code` auth-code guard. Verified live on both Desktop and CLI portable OAuth (`2026-12-23`).
+2. **Per-Account Independent Solo Timelines & Dual-Track Pool Capacity**: Removed cross-account calibration (`solo_account_calibrated`); added per-account `fingerprint_zero` / flexible ISO start, `unbounded` ongoing solo end, `add`/`update`/`close_active`/`remove`, editable shared weekly reference (`$2,400` Ultra default) separated from solo WLS fit, `exact_solo` bar display, and zero-usage anomaly alerts.
+3. **`R02` Polish Closure**: Closed all `9/9` deferred `A001-Review-R02` items; see [v0.8.1.md](../release/v0.8.1.md).
+
+## 5. Planned Next Milestone: `v0.8.2+` Backlog (`planned`)
+
+1. **`A001-Review-R04` non-blocking follow-ups**: Fix `R04-F01` (non-UTC+8 Solo Window modal preset/edit prefill timezone symmetry) and `R04-N01`–`R04-N03` polish items.
+2. **Guided host-to-portable `.gemini` copy-only wizard**: Strict idle-process/WAL gate, credential-excluding allowlist copy (host untouched as rollback), SHA-256 + SQLite integrity check, and atomic `[portable].enabled` switch.
 
 ### Stop Conditions
 

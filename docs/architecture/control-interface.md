@@ -1,6 +1,6 @@
 # Control Interface and Status Interpretation
 
-Maintainer: `A001`; last source check: 2026-12-22. Sources: [control.rs](../../settings/src/control.rs), [control_usage.rs](../../settings/src/control_usage.rs), [update.rs](../../settings/src/update.rs), [bootstrap.rs](../../settings/src/bootstrap.rs), [backend.rs](../../gui/src/backend.rs), [lib.rs](../../settings/src/lib.rs), and [model.rs](../../gui/src/model.rs). Starting in `v0.8.0`, both the GUI panel and unified CLI (`Antigravity-Control.exe --status / --verify / --start-app / --start-firefox / --start-proxy / --start-hotspot / --stop-hotspot / --reset-hotspot / --stop-all / --action`) call `ag_settings::control::execute_action` in-process (**63 Actions** total: adding 3 upstream update Actions and 4 official runtime component bootstrap Actions on top of `v0.7.4`'s 56 Actions, all enforcing `deny_unknown_fields`). Related operational guides: [settings-and-profiles.md](../runbooks/settings-and-profiles.md) and [panel-interaction.md](../design/panel-interaction.md). Frozen internal contract references live under `docs/tasks/` (excluded from the public tree).
+Maintainer: `A001`; last source check: 2026-12-23. Sources: [control.rs](../../settings/src/control.rs), [control_usage.rs](../../settings/src/control_usage.rs), [cli_shim.rs](../../settings/src/cli_shim.rs), [update.rs](../../settings/src/update.rs), [bootstrap.rs](../../settings/src/bootstrap.rs), [backend.rs](../../gui/src/backend.rs), [lib.rs](../../settings/src/lib.rs), and [model.rs](../../gui/src/model.rs). Starting in `v0.8.1`, both the GUI panel and unified CLI (`Antigravity-Control.exe --status / --verify / --start-app / --start-firefox / --start-proxy / --start-hotspot / --stop-hotspot / --reset-hotspot / --stop-all / --action`) call `ag_settings::control::execute_action` in-process (**64 Actions** total: adding read-only `GetCliIntegration` on top of `v0.8.0`'s 63 Actions, all enforcing `deny_unknown_fields`), paired with the companion CUI shim `ag-cli.exe`. Related operational guides: [settings-and-profiles.md](../runbooks/settings-and-profiles.md) and [panel-interaction.md](../design/panel-interaction.md). Frozen internal contract references live under `docs/tasks/` (excluded from the public tree).
 
 ## Entry Points, Envelope, and Concurrency
 
@@ -15,14 +15,14 @@ Additional CLI flags parsed by [main.rs](../../gui/src/main.rs): `--root <dir>`,
 
 Every action returns the uniform JSON envelope `{ ok, message, status, data, error }`. Failures set `error = { code, field, suggestion }` and exit with code `1`; whenever a safe snapshot is available, `status` is still populated. Success exits with code `0`.
 
-The **17 read-only actions** do not acquire `.local/control.lock` (`script/usage/` serializes its own SQLite index via `index.lock`):
-`Status`, `GetSettings`, `ValidateSettings`, `GetIntegrity`, `ListProfiles`, `ListProxyProfiles`, `InspectProxyProfile`, `GetHotspot`, `GetUsageDashboard`, `GetUsageSession`, `GetUsageOverlay`, `GetUsageLedger`, `ExportUsage`, `GetUpdateState`, `CheckAppUpdate`, `GetRuntimeComponents`, `VerifyRuntimeComponents`.
+The **18 read-only actions** do not acquire `.local/control.lock` (`script/usage/` serializes its own SQLite index via `index.lock`):
+`Status`, `GetSettings`, `ValidateSettings`, `GetIntegrity`, `ListProfiles`, `ListProxyProfiles`, `InspectProxyProfile`, `GetHotspot`, `GetUsageDashboard`, `GetUsageSession`, `GetUsageOverlay`, `GetUsageLedger`, `ExportUsage`, `GetUpdateState`, `CheckAppUpdate`, `GetRuntimeComponents`, `VerifyRuntimeComponents`, `GetCliIntegration`.
 
 The remaining **46 mutating actions** hold the exclusive `.local/control.lock` and re-read settings and process ownership inside the lock. All payloads are native UTF-8 JSON passed in-process (no PowerShell 5.1 piping or temporary request files). Inputs must never contain proxy credentials, cookies, or tokens.
 
 Closing the panel keeps the core, App, and langpack host running. Worker `Refresh` maps to `Status`; `Shutdown` stops only the worker thread.
 
-## Complete 63-Action Inventory
+## Complete 64-Action Inventory
 
 | Group | Actions (Exact Names) | Lock | Notes |
 | --- | --- | --- | --- |
@@ -34,7 +34,7 @@ Closing the panel keeps the core, App, and langpack host running. Worker `Refres
 | Usage Read & Export (5) | `GetUsageDashboard` (RO), `GetUsageSession` (RO), `GetUsageOverlay` (RO), `GetUsageLedger` (RO), `ExportUsage` (RO) | None on `control.lock` | Uses `index.lock` inside the usage store when indexing |
 | Usage Ledger, Calibration & Auto Probe (16) | `RebuildUsageIndex`, `SetUsageActiveAccount`, `SaveUsageAccount`, `DeleteUsageAccount`, `AssignUsageSessionAccount`, `SaveUsagePricing`, `ProbeUsageQuotaCli`, `BindUsageCurrentAccount`, `AssignUsageStepsAccount`, `BatchAssignUsageAccount`, `SaveUsageSessionAnnotation`, `RestoreUsageSessionAttribution`, `ResetUsageLedger`, `SetUsageQuotaSoloClaimed`, `SetUsageSoloWindow`, `RunAutoUsageQuotaProbe` | Write lock | `RecordUsageQuotaSnapshot` was removed in `v0.7.4`; `SetUsageSoloWindow` and `RunAutoUsageQuotaProbe` enforce `deny_unknown_fields` |
 | Upstream Update Channel (3) | `GetUpdateState` (RO), `CheckAppUpdate` (RO network check + atomic state write), `DismissUpdateVersion` | Write lock for `DismissUpdateVersion` | Hardcoded to `grshlogan/antigravity-grsh-launcher` GitHub Releases; read-only notification only (never downloads or overwrites `Antigravity-Control.exe`) |
-| Runtime Component Bootstrap (4) | `GetRuntimeComponents` (RO), `VerifyRuntimeComponents` (RO), `InstallRuntimeComponent`, `ImportRuntimeComponent` | Write lock for `Install*`/`Import*` | Strict HTTPS host allowlist + redirect `%{url_effective}` verification, mandatory SHA-256 before extraction, pure-Rust ZIP pre-validation, read-only local offline import, and post-install hooks (`policies.json` / `proxy-hook`) |
+| Runtime Component Bootstrap & CLI Integration (5) | `GetRuntimeComponents` (RO), `VerifyRuntimeComponents` (RO), `InstallRuntimeComponent`, `ImportRuntimeComponent`, `GetCliIntegration` (RO) | Write lock for `Install*`/`Import*` | Strict HTTPS host allowlist + redirect `%{url_effective}` verification, mandatory SHA-256 before extraction, pure-Rust ZIP pre-validation, read-only local offline import, post-install hooks (`policies.json` / `proxy-hook`), and metadata-only `ag-cli.exe` / portable CLI auth readiness |
 
 ## Settings Page Interface
 
@@ -78,6 +78,8 @@ File integrity defaults to `warn`, surfacing hints in `status.warnings` without 
 | `ADMIN_REQUIRED` | Trigger the on-demand elevation confirmation dialog for controlled hotspot operations |
 | `QUOTA_CLI_PROXY_UNVERIFIED` | Loopback proxy canary check failed or was unverified; block direct CLI fallback |
 | `QUOTA_CLI_ACCOUNT_MISMATCH` | Active login fingerprint conflicts with bound account; block writing mixed snapshots |
+| `QUOTA_CLI_NOT_SIGNED_IN` | Portable CLI (`agy.exe`) has not completed its independent OAuth sign-in; guide user to run `ag-cli.exe` auth-code login over controlled proxy |
+| `USAGE_SOLO_WINDOW_OVERLAP`, `USAGE_ANCHOR_UNAVAILABLE` | Overlapping per-account solo intervals or missing fingerprint anchor; keep user input and show exact guidance |
 
 Additional errors may originate from missing paths, occupied ports, or absent components; the source code is authoritative. Status output is a point-in-time snapshot, never an authorization ticket—every action re-verifies preconditions.
 

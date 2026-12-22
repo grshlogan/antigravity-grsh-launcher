@@ -1,6 +1,6 @@
 # Antigravity Desktop (`2.42.0`) and CLI (`agy.exe 1.5.22`) Portable Path and Credential Analysis
 
-- Status: `verified` (static analysis and read-only `--help` checks); dual-track runtime credential details remain `hypothesis` pending isolated sandbox verification.
+- Status: `verified` (static analysis, read-only `--help` checks, and live dual-client portable Ultra OAuth + `agy.exe` quota probe verified 2026-12-23).
 - Purpose: Provide empirical grounding for a fully portable `data/antigravity-home/` layout without breaking Windows child toolchains (`git`, `cargo`, `rustup`, `pwsh`, `ssh`) or polluting the host Windows Credential Manager.
 - Maintainers: `A001` (synthesis) / `A003` (backend implementation reference).
 
@@ -14,11 +14,14 @@
    - No official Desktop env var overrides the `.gemini` root independently of `USERPROFILE` (`ANTIGRAVITY_HOME`, `GEMINI_CLI_HOME`, and `AGY_HOME` have zero references; `ANTIGRAVITY_GEMINI_DIR`, `ANTIGRAVITY_APP_DATA_DIR`, and `JETSKI_APP_DATA_DIR` are internal child-process vars, not LS root switches).
    - `app.asar` `dist/paths.js` hardcodes `path.join(os.homedir(), '.gemini', 'antigravity')`, and `dist/languageServer.js` spawns `language_server.exe` without `--gemini_dir` while forwarding `process.env`.
    - Both `language_server.exe` and `cli/agy.exe` accept hidden flags `--gemini_dir <abs>` / `--app_data_dir <rel>` (verified read-only via `agy.exe --gemini_dir ... usage --help`, exit `0`), though the Desktop host does not forward them.
-3. **Credential Storage and `cli/agy.exe` Sync** (`verified` + partial `hypothesis`):
+3. **Credential Storage and `cli/agy.exe` Sync** (`verified`, live-confirmed 2026-12-23):
    - Both default to **Windows Credential Manager (`wincred`)**, which is scoped to the Windows login session and unaffected by `USERPROFILE` / `APPDATA`.
-   - Both natively honor **`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`** (`codeassistclient.forceFileFromEnv`), disabling OS keyring access and storing OAuth tokens as files under `.gemini/` (`jetski-standalone-oauth-token*` / `*-oauth-token*`) to avoid polluting host Credential Manager.
+   - Both natively honor **`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`** (`codeassistclient.forceFileFromEnv`), disabling OS keyring access and storing OAuth tokens as **separate product-scoped files** inside the shared portable `data/antigravity-home/.gemini/`:
+     - Desktop App writes `.gemini/jetski-standalone-oauth-token-unified` (plus `-session`).
+     - CLI (`agy.exe`) writes and reads `.gemini/antigravity-cli/antigravity-oauth-token-unified` (plus `-session`).
+   - Because Desktop and CLI hold independent OAuth token files, switching to portable mode requires signing in once in Desktop and once in CLI (recommended via `ag-cli.exe --ag-no-server login --no-browser`, which uses the public `https://antigravity.google/oauth-callback` auth-code page compatible with isolated Firefox or mobile browsers). Never copy or link one product's token file into the other's slot.
    - `authstore.UserScope` honors `ANTIGRAVITY_CREDENTIAL_SCOPE` (otherwise reads `%APPDATA%\antigravity\credential-user-scope`).
-   - `agy.exe` defaults `--app_data_dir` to `antigravity-cli` (distinct from Desktop's `antigravity`) and uses shared CLI discovery `cli-server.json` (disabled with `--no-server`).
+   - `agy.exe` defaults `--app_data_dir` to `antigravity-cli` (distinct from Desktop's `antigravity`), reads shared `.gemini/config/config.json`, and uses shared CLI discovery `cli-server.json` (disabled with `--no-server`).
 
 ## 2. Full Portability Requirements (Option B) and Side-Effect Mitigation
 
@@ -50,9 +53,8 @@ Because `dist/languageServer.js` forwards `process.env` into built-in terminals 
    - Redirecting `LOCALAPPDATA` can affect Microsoft Store app execution aliases (`python` / `wt`) depending on `PATH`.
    - `ssh` and PowerShell `$PROFILE` follow the portable `USERPROFILE`.
 
-## 3. Pre-Default Sandbox Verification Gate (`hypothesis`)
+## 3. Live Dual-Client Verification Record (`verified`, 2026-12-23)
 
-Before making portable mode the default, execute an authorized isolated smoke test confirming:
-1. With `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`, Desktop login and refresh persist strictly inside portable `.gemini/` without writing to Windows Credential Manager.
-2. `agy.exe --no-server usage --json` under matching env vars (testing whether `--gemini_dir` / `--app_data_dir antigravity` are needed) reads the same portable login state reliably.
-3. Exact path of `language_server.log` under `--user-data-dir` + `APPDATA` redirection.
+Live portable deployment under `data/antigravity-home/` verified:
+1. With `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`, Desktop login persists to `.gemini/jetski-standalone-oauth-token-unified` and preserves conversations/usage SQLite without writing to Windows Credential Manager.
+2. `ag-cli.exe` with `portable.cli_force_auth_code = true` automatically intercepts unauthenticated portable CLI launches, completes official `--no-server login --no-browser` auth-code OAuth into `.gemini/antigravity-cli/antigravity-oauth-token-unified`, opens the interactive `Antigravity CLI` TUI with native `Ctrl+C`, and passes both `login --status` (`exit 0`) and `usage --json` (`exit 0`) strictly over the controlled loopback SOCKS5 proxy.

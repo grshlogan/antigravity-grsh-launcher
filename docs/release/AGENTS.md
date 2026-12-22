@@ -9,6 +9,7 @@ These documents record local workstation deliveries; there are no Git tags, remo
 
 Each release record captures user-visible behavior, date, source/artifact baseline, artifact paths and SHA-256 hashes, verification pointers, known issues, and uncovered scope. Without Git commits, bind strictly to actual file hashes rather than inventing commit IDs.
 
+- [v0.8.1.md](v0.8.1.md): Pure CLI mode (`modules.app`), companion CUI shim `ag-cli.exe` with fail-closed proxy & `portable.cli_force_auth_code` auth-code guard, `GetCliIntegration` (**64** Actions) & `QUOTA_CLI_NOT_SIGNED_IN`, strictly per-account solo timelines (`fingerprint_zero` / flexible ISO / `unbounded`), dual-track weekly pool reference (`$2,400` Ultra default vs WLS), zero-usage anomaly alerts, and `R02` polish closures.
 - [v0.8.0.md](v0.8.0.md): Unified `runtime/` + `data/` + `logs/` layout, optional `[portable]` home & `[modules]` gating, hardcoded GitHub Releases update checker (`UpdateNotesWindow`), official SHA-256 component bootstrap & offline import (`63` Actions), `Sarasa UI SC v1.0.44` (`SIL OFL 1.1`) fonts, and rollback-capable migration/deploy tooling.
 - [v0.7.4.md](v0.7.4.md): Pure official periodic background quota probing, removal of manual calibration, per-pool baselines, solo-window origin-through-WLS regression, and `Review-R09` polish closure.
 - [v0.7.3.md](v0.7.3.md): Contract `v1.2–v1.5` backend upgrades, historical step attribution self-healing, 60fps Conversations redesign, and flat Accounts & Quota view.

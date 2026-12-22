@@ -8,7 +8,7 @@ This project manages a dedicated Mihomo proxy path, the official Google Antigrav
 - **Delivery scope & current state**: Read [docs/STATUS.md](docs/STATUS.md). App installation, sign-in, proxy hook coverage, mandatory localization, and usage telemetry are separate acceptance items and never substitute for one another.
 - **Development & maintenance**: Start at [docs/START_HERE.md](docs/START_HERE.md) and navigate via [docs/index.md](docs/index.md).
 - **GUI & CLI reference**: See [gui/README.md](gui/README.md).
-- **Next stage**: Read [docs/plan/roadmap.md](docs/plan/roadmap.md). `v0.8.0` delivers `runtime/` + `data/` separation, optional modules, portable home support, upstream update checking, and official component bootstrap (`Sarasa UI SC` OFL-1.1 fonts).
+- **Next stage**: Read [docs/plan/roadmap.md](docs/plan/roadmap.md). `v0.8.1` builds on `v0.8.0`'s `runtime/` + `data/` separation and `Sarasa UI SC` (`SIL OFL 1.1`) fonts with Pure CLI Mode (`modules.app`), companion CUI shim `ag-cli.exe` (with default auth-code login guard and Pebrel/external terminal support), portable CLI auth diagnostics, strictly per-account solo timelines, dual-track weekly pool references, and zero-usage anomaly alerts.
 
 The control panel exposes five sidebar views: Overview, Connections, Activity, Usage Analytics, and Settings. Metrics are scoped strictly to this project's dedicated core. Closing the panel leaves managed apps and the dedicated core running; use the panel stop actions or CLI flags to stop them cleanly.
 
