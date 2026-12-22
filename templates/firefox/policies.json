@@ -1,0 +1,145 @@
+{
+  "policies": {
+    "DisableTelemetry": true,
+    "DisableFirefoxStudies": true,
+    "DisablePocket": true,
+    "DisableFirefoxAccounts": true,
+    "DisableFeedbackCommands": true,
+    "DisableProfileImport": true,
+    "DisableSetDesktopBackground": true,
+    "DontCheckDefaultBrowser": true,
+    "OverrideFirstRunPage": "",
+    "OverridePostUpdatePage": "",
+    "AppAutoUpdate": false,
+    "BackgroundAppUpdate": false,
+    "NetworkPrediction": false,
+    "SearchSuggestEnabled": false,
+    "PasswordManagerEnabled": false,
+    "OfferToSaveLogins": false,
+    "SSLVersionMin": "tls1.2",
+    "DNSOverHTTPS": {
+      "Enabled": false,
+      "Locked": true
+    },
+    "Proxy": {
+      "Mode": "manual",
+      "SOCKSProxy": "127.0.0.1:7990",
+      "SOCKSVersion": 5,
+      "UseProxyForDNS": true,
+      "Locked": true
+    },
+    "EnableTrackingProtection": {
+      "Value": true,
+      "Locked": true,
+      "Cryptomining": true,
+      "Fingerprinting": true,
+      "EmailTracking": true
+    },
+    "Cookies": {
+      "Behavior": "reject-tracker-and-partition-foreign",
+      "Locked": true
+    },
+    "ExtensionSettings": {
+      "*": {
+        "installation_mode": "blocked"
+      }
+    },
+    "InstallAddonsPermission": {
+      "Default": false
+    },
+    "Permissions": {
+      "Location": { "BlockNewRequests": true, "Locked": true },
+      "Camera": { "BlockNewRequests": true, "Locked": true },
+      "Microphone": { "BlockNewRequests": true, "Locked": true },
+      "Notifications": { "BlockNewRequests": true, "Locked": true },
+      "VirtualReality": { "BlockNewRequests": true, "Locked": true }
+    },
+    "UserMessaging": {
+      "WhatsNew": false,
+      "ExtensionRecommendations": false,
+      "FeatureRecommendations": false,
+      "UrlbarInterventions": false,
+      "SkipOnboarding": true,
+      "MoreFromMozilla": false
+    },
+    "FirefoxHome": {
+      "Search": false,
+      "TopSites": false,
+      "SponsoredTopSites": false,
+      "Highlights": false,
+      "Pocket": false,
+      "SponsoredPocket": false,
+      "Snippets": false,
+      "Locked": true
+    },
+    "Preferences": {
+      "network.proxy.allow_hijacking_localhost": { "Value": false, "Status": "locked" },
+      "network.proxy.no_proxies_on": { "Value": "localhost, 127.0.0.1", "Status": "locked" },
+      "network.proxy.failover_direct": { "Value": false, "Status": "locked" },
+      "network.proxy.share_proxy_settings": { "Value": false, "Status": "locked" },
+
+      "network.trr.mode": { "Value": 5, "Status": "locked" },
+      "network.dns.disableIPv6": { "Value": true, "Status": "locked" },
+      "network.dns.disablePrefetch": { "Value": true, "Status": "locked" },
+      "network.dns.disablePrefetchFromHTTPS": { "Value": true, "Status": "locked" },
+      "network.prefetch-next": { "Value": false, "Status": "locked" },
+      "network.predictor.enabled": { "Value": false, "Status": "locked" },
+      "network.predictor.enable-prefetch": { "Value": false, "Status": "locked" },
+      "network.http.speculative-parallel-limit": { "Value": 0, "Status": "locked" },
+      "browser.urlbar.speculativeConnect.enabled": { "Value": false, "Status": "locked" },
+      "network.http.http3.enable": { "Value": false, "Status": "locked" },
+
+      "media.peerconnection.enabled": { "Value": false, "Status": "locked" },
+      "media.navigator.enabled": { "Value": false, "Status": "locked" },
+      "media.peerconnection.ice.default_address_only": { "Value": true, "Status": "locked" },
+      "media.peerconnection.ice.no_host": { "Value": true, "Status": "locked" },
+      "media.peerconnection.ice.proxy_only": { "Value": true, "Status": "locked" },
+      "media.peerconnection.ice.proxy_only_if_behind_proxy": { "Value": true, "Status": "locked" },
+      "media.peerconnection.ice.obfuscate_host_addresses": { "Value": true, "Status": "locked" },
+
+      "geo.enabled": { "Value": false, "Status": "locked" },
+      "geo.provider.network.url": { "Value": "", "Status": "locked" },
+      "browser.region.network.url": { "Value": "", "Status": "locked" },
+      "browser.region.update.enabled": { "Value": false, "Status": "locked" },
+      "browser.search.geoip.url": { "Value": "", "Status": "locked" },
+      "browser.search.geoSpecificDefaults": { "Value": false, "Status": "locked" },
+      "browser.search.geoSpecificDefaults.url": { "Value": "", "Status": "locked" },
+      "services.settings.server": { "Value": "", "Status": "locked" },
+      "device.sensors.enabled": { "Value": false, "Status": "locked" },
+      "dom.battery.enabled": { "Value": false, "Status": "locked" },
+      "beacon.enabled": { "Value": false, "Status": "locked" },
+      "browser.send_pings": { "Value": false, "Status": "locked" },
+
+      "network.connectivity-service.enabled": { "Value": false, "Status": "locked" },
+      "network.captive-portal-service.enabled": { "Value": false, "Status": "locked" },
+
+      "browser.safebrowsing.malware.enabled": { "Value": false, "Status": "locked" },
+      "browser.safebrowsing.phishing.enabled": { "Value": false, "Status": "locked" },
+      "browser.safebrowsing.downloads.enabled": { "Value": false, "Status": "locked" },
+      "browser.safebrowsing.downloads.remote.enabled": { "Value": false, "Status": "locked" },
+      "security.OCSP.enabled": { "Value": 0, "Status": "locked" },
+
+      "toolkit.telemetry.enabled": { "Value": false, "Status": "locked" },
+      "toolkit.telemetry.unified": { "Value": false, "Status": "locked" },
+      "datareporting.healthreport.uploadEnabled": { "Value": false, "Status": "locked" },
+      "datareporting.policy.dataSubmissionEnabled": { "Value": false, "Status": "locked" },
+      "app.shield.optoutstudies.enabled": { "Value": false, "Status": "locked" },
+      "browser.discovery.enabled": { "Value": false, "Status": "locked" },
+      "browser.newtabpage.activity-stream.feeds.telemetry": { "Value": false, "Status": "locked" },
+      "browser.newtabpage.activity-stream.telemetry": { "Value": false, "Status": "locked" },
+
+      "browser.search.update": { "Value": false, "Status": "locked" },
+      "browser.search.suggest.enabled": { "Value": false, "Status": "locked" },
+      "browser.urlbar.suggest.searches": { "Value": false, "Status": "locked" },
+      "extensions.update.enabled": { "Value": false, "Status": "locked" },
+      "extensions.getAddons.cache.enabled": { "Value": false, "Status": "locked" },
+      "app.update.enabled": { "Value": false, "Status": "locked" },
+      "app.update.auto": { "Value": false, "Status": "locked" },
+
+      "network.cookie.cookieBehavior": { "Value": 5, "Status": "locked" },
+      "privacy.firstparty.isolate": { "Value": true, "Status": "locked" },
+      "network.http.referer.XOriginPolicy": { "Value": 2, "Status": "locked" },
+      "network.http.referer.trimmingPolicy": { "Value": 2, "Status": "locked" }
+    }
+  }
+}

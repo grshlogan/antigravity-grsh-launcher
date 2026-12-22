@@ -1,0 +1,138 @@
+# Example backend configuration for antigravity-grsh-launcher (v0.8.0+).
+# Copy to config.toml for a fresh local deployment. This file never stores
+# proxy credentials, tokens, cookies, or emails; config.toml is git-ignored.
+schema_version = 1
+
+[paths]
+mihomo = "runtime/bin/mihomo.exe"
+firefox = "runtime/firefox/firefox.exe"
+app = "runtime/app/Antigravity.exe"
+cli = "runtime/cli/agy.exe"
+node = "runtime/bin/node.exe"
+runtime = "data/state/proxy"
+state = "data/state"
+logs = "logs"
+
+[portable]
+# Fresh portable installs keep Electron data, .gemini state, and file-based
+# OAuth tokens inside data/antigravity-home instead of the host user profile.
+# Existing config.toml files omitting [portable] default to enabled = false
+# so upgrades preserve an existing host login.
+enabled = true
+home_dir = "data/antigravity-home"
+force_file_token_storage = true
+preserve_dev_toolchains = true
+inherit_git_config = false
+
+[modules]
+# Optional modules stay off by default for minimal open-source deployments.
+hotspot = false
+firefox = false
+langpack = true
+usage = true
+
+[proxy]
+# Three distinct local loopback ports; listeners always bind to 127.0.0.1.
+firefox_port = 7990
+app_port = 7991
+controller_port = 7992
+# Profile IDs stay decoupled from YAML files; empty list means none registered yet.
+profiles_dir = "data/proxy"
+selected_profile = ""
+profiles = []
+# Example: { id = "office", name = "Office", config = "data/proxy/office.yaml", target_group = "PROXY" }
+
+[hotspot]
+mode = "proxy" # "proxy" shares the dedicated core; "normal" runs standalone TUN.
+normal_dns = "223.5.5.5" # Used only in normal mode (IPv4[:port], system, or DNS URI).
+ssid = "Antigravity-AP"
+passphrase = "" # Local only: 8-63 printable ASCII chars; empty blocks start, never echoed.
+band = "auto" # "auto", "2.4ghz", or "5ghz"
+tun_device = "HotspotTUN"
+controller_port = 17992
+fallback_mixed_port = 17995
+enable_fallback_proxy = true
+
+[monitor]
+status_interval_ms = 5000
+metrics_interval_ms = 1000
+connect_timeout_ms = 1000
+request_timeout_ms = 2000
+probe_url = "https://api.ipify.org"
+probe_connect_timeout_ms = 8000
+probe_timeout_ms = 20000
+
+[lifecycle]
+default_targets = ["app"]
+start_timeout_ms = 30000
+stop_timeout_ms = 15000
+retry_interval_ms = 200
+retries = 20
+lock_timeout_ms = 2000
+control_timeout_ms = 90000
+
+[langpack]
+enabled = true
+directory = "runtime/components/langpack/v1.13.0"
+http_timeout_ms = 1500
+command_timeout_ms = 2000
+connect_timeout_ms = 2500
+poll_interval_ms = 4000
+heartbeat_timeout_ms = 15000
+failure_limit = 3
+stop_timeout_ms = 6000
+
+[integrity]
+# off: skip hash comparison; warn: surface warnings; strict: block affected actions.
+# Process ownership, loopback binding, structural checks, and no-direct-fallback always apply.
+routes = "warn"
+components = "warn"
+auto_sync = false
+
+[firefox]
+selected_profile = "default"
+new_profiles_dir = "data/firefox-profiles"
+
+[[firefox.profiles]]
+id = "default"
+name = "default"
+path = "data/firefox-profiles/default"
+
+[usage]
+enabled = true
+overlay_enabled = true
+overlay_slots = ["ctx_pct", "cache_pct", "tps", "ttft", "account", "family_share"]
+overlay_speed_mode = "e2e"
+refresh_interval_ms = 5000
+compact_warn_pct = 75
+ttl_warn_sec = 300
+# 0 fits TTL from history (75% safety margin); 60-3600 pins the countdown ceiling in seconds.
+ttl_override_sec = 0
+usd_cny_rate = 7.2
+quota_auto_cli = false
+# Background official quota probe interval (minutes): 0 disables timer, 1-60 enables (default 5).
+quota_probe_interval_min = 5
+active_account_id = ""
+conversations_dir = ""
+brain_dir = ""
+data_dir = "data/usage"
+# Each account supports optional auto_match_fingerprint (16-char lowercase SHA-256 hex prefix).
+accounts = []
+pricing_overrides = []
+
+[update]
+# Hardcoded upstream repo: grshlogan/antigravity-grsh-launcher (read-only GitHub Releases check).
+auto_check = true
+check_interval_hours = 6
+# "auto": running core SOCKS5 -> proxy_url -> direct; "proxy_only"; "direct".
+network_mode = "auto"
+proxy_url = ""
+dismissed_version = ""
+
+[bootstrap]
+# Network mode for official component downloads (strict HTTPS host allowlist).
+network_mode = "auto"
+proxy_url = ""
+
+# The [gui] section is owned by the panel; backend edits preserve its contents and comments.
+[gui]

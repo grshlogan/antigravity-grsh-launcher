@@ -1,0 +1,26 @@
+Sarasa Gothic / Sarasa UI SC (be5invis/Sarasa-Gothic v1.0.44)
+Copyright (c) 2015-2025, Renzhi Li (aka. Belleve Invis, belleve@typeof.net).
+Portions Copyright (c) 2016 The Inter Project Authors.
+Portions Copyright (c) 2014-2021 Adobe Systems Incorporated (http://www.adobe.com/), with Reserved Font Name 'Source'.
+Portions Copyright (c) 2012 Google Inc.
+
+License: SIL Open Font License, Version 1.1 (see OFL-Sarasa.txt in this directory).
+Upstream repository: https://github.com/be5invis/Sarasa-Gothic/releases/tag/v1.0.44
+
+Bundled assets (lossless gzip level 9 of unmodified official TrueType files; restored in memory at runtime without altering glyph tables):
+- SarasaUiSC-Regular.ttf.gz (weight 400 / Regular)
+  - Source TTF size: 24,049,996 bytes
+  - Source TTF SHA-256: d353d39e948f6f826a9db6cf86ee93a68c435fc7133c33fbf29ff9d0e2edd2c0
+- SarasaUiSC-SemiBold.ttf.gz (weight 600 / SemiBold)
+  - Source TTF size: 23,978,372 bytes
+  - Source TTF SHA-256: 7b880eb9a55b4446f3991d5cc82423c1df164cb8cc0a3fb584398400cfdf7bac
+- SarasaUiSC-Bold.ttf.gz (weight 700 / Bold)
+  - Source TTF size: 23,896,256 bytes
+  - Source TTF SHA-256: c147f2e5b512ea864b3b011e2e97c35d38e084c5800a48428340327bbd7f55fc
+
+License file:
+- OFL-Sarasa.txt
+  - Size: 4,702 bytes
+  - SHA-256: 32c932e0dbae4f6e6386964bbc2d04178707665a05ca65cf636241af13d50a53
+
+Note: Monospace code/identifier text uses system monospace fonts (JetBrains Mono / Cascadia Mono / Consolas). Disable embedded UI fonts at build time via `--no-default-features`.

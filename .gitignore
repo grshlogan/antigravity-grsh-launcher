@@ -1,0 +1,38 @@
+# Build outputs & local binaries
+/gui/target/
+/settings/target/
+/Antigravity-Control.exe
+/bin/ag-settings.exe
+
+# Deployment runtime & user data (never commit)
+/runtime/
+/data/
+/logs/
+/backups/
+/config.toml
+/.local/
+
+# Local agent workflow folders (reserved for workflow skills, never tracked)
+/docs/tasks/
+/docs/handoff/
+
+# Legacy deployment directories (retained ignore guards)
+/app/
+/cli/
+/bin/
+/components/
+/firefox/
+/hook/
+/proxy/
+/sources/
+/learn/
+/installers/
+/ghost-test/
+
+# OS / editor / temporary artifacts
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.log
+.DS_Store
+Thumbs.db

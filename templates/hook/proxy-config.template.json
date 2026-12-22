@@ -1,0 +1,31 @@
+{
+  "_version": "2.6.11",
+  "proxy": { "type": "socks5", "host": "127.0.0.1", "port": 7991 },
+  "target_processes": ["Antigravity.exe", "agy.exe", "language_server.exe", "language_server_windows", "node.exe"],
+  "child_injection": true,
+  "child_injection_mode": "filtered",
+  "child_injection_exclude": [],
+  "ui": { "client_hook": false },
+  "diagnostics": { "agent_ip_probe": false },
+  "fake_ip": { "enabled": true, "cidr": "198.18.0.0/15" },
+  "timeout": { "recv": 5000, "send": 5000, "connect": 5000 },
+  "proxy_rules": {
+    "allowed_ports": [],
+    "dns_mode": "proxy",
+    "ipv6_mode": "block",
+    "udp_mode": "auto",
+    "udp_fallback": "block",
+    "routing": {
+      "enabled": true,
+      "priority_mode": "order",
+      "default_action": "proxy",
+      "use_default_private": false,
+      "rules": [
+        { "name": "loopback", "action": "direct", "ip_cidrs_v4": ["127.0.0.0/8"] }
+      ]
+    }
+  },
+  "updates": { "enabled": false, "allow_insecure_mirrors": false, "mirrors": [] },
+  "log_level": "info",
+  "traffic_logging": false
+}
