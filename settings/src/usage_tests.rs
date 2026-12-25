@@ -6272,8 +6272,11 @@ fn v16_probe_fingerprint_mismatch_canary_cache_and_auto_probe_guards() {
     let verified1 = cache1["verified_at_ms"].as_u64().unwrap();
     assert_eq!(cache1["app_port"], free_ports[1]);
     assert_eq!(cache1["core_pid"], _guard.child.process.pid);
-    assert!(cache1["agy_size"].as_u64().is_some());
-    assert!(cache1["agy_mtime_ms"].as_u64().is_some());
+    assert!(cache1["agy_sha256"].as_str().is_some_and(|h| h.len() == 64));
+    assert!(
+        cache1.get("agy_size").is_none() && cache1.get("agy_mtime_ms").is_none(),
+        "canary cache must key on agy.exe SHA-256 only, never on (size, mtime)"
+    );
 
     let status1 = load_auto_probe_status(root, &state_dir).unwrap();
     assert_eq!(status1.last_result, "ok");
@@ -7711,4 +7714,359 @@ fn b08_delete_usage_quota_snapshot_removes_only_target_and_handles_not_found() {
     let disabled = execute_action(root, "DeleteUsageQuotaSnapshot", json!({"id": "snap-keep"}));
     assert!(!disabled.ok);
     assert_eq!(disabled.error.unwrap().code, "MODULE_DISABLED");
+}
+
+/// Minimal `.exe`-like byte fixtures for the canary cache, built locally in this process only:
+/// the canary negative proxy test provably fails closed without any live CLI.
+#[cfg(test)]
+mod r05_f02_canary_cache {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::UNIX_EPOCH;
+
+    static FIXTURE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    const CORE_PID: u32 = 4_096;
+    const CORE_TICKS: u64 = 133_000_000_000_000_001;
+    const APP_PORT: u16 = 5_789;
+    const VERIFIED_AT_MS: u64 = 1_700_000_000_000;
+
+    fn fixture_dir(tag: &str) -> PathBuf {
+        let n = FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("ag-r05-f02-{}-{}-{}", tag, std::process::id(), n));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_fixture(path: &Path, bytes: &[u8], mtime_ms: u64) -> (u64, u64) {
+        fs::write(path, bytes).unwrap();
+        let stamp = UNIX_EPOCH + std::time::Duration::from_millis(mtime_ms);
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        let meta = fs::metadata(path).unwrap();
+        let mtime = meta
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        (meta.len(), mtime)
+    }
+
+    fn write_cache_json(state_dir: &Path, body: Value) {
+        fs::write(
+            state_dir.join(super::QUOTA_CANARY_CACHE_FILENAME),
+            serde_json::to_vec_pretty(&body).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn write_cache_for_exe(state_dir: &Path, agy_exe: &Path) -> Value {
+        let sha = crate::hash_file(agy_exe).unwrap();
+        let body = json!({
+            "agy_sha256": sha,
+            "core_pid": CORE_PID,
+            "core_creation_ticks": CORE_TICKS,
+            "app_port": APP_PORT,
+            "verified_at_ms": VERIFIED_AT_MS,
+        });
+        write_cache_json(state_dir, body.clone());
+        body
+    }
+
+    #[test]
+    fn r05_f02_canary_cache_hit_always_verifies_agy_sha256_and_rejects_same_size_mtime_swap() {
+        let root = fixture_dir("swap");
+        let state_dir = root.join("data").join("usage");
+        fs::create_dir_all(&state_dir).unwrap();
+        let agy_exe = root.join("agy.exe");
+        let original: Vec<u8> = (0..4096u32)
+            .map(|i| (i.wrapping_mul(37) & 0xff) as u8)
+            .collect();
+        let mut swapped = original.clone();
+        // Same byte length, flipped middle byte: identical size, identical mtime, different content.
+        swapped[2048] ^= 0xff;
+        assert_ne!(original, swapped);
+
+        let stamp_ms = 1_700_000_500_000u64;
+        let (orig_size, orig_mtime) = write_fixture(&agy_exe, &original, stamp_ms);
+        let cache_body = write_cache_for_exe(&state_dir, &agy_exe);
+        let now_ms = VERIFIED_AT_MS + 60_000;
+        assert!(
+            crate::control::usage::canary_cache_hit_for_test(
+                &state_dir, &agy_exe, CORE_PID, CORE_TICKS, APP_PORT, now_ms,
+            ),
+            "matching content identity with fresh core/port/TTL must hit"
+        );
+
+        // Swap the executable payload in place while pinning `(size, mtime)` back to the same
+        // values. Under the removed `(size, mtime)` key this was a cache hit; a content-keyed
+        // cache must miss and force a fresh canary run.
+        fs::write(&agy_exe, &swapped).unwrap();
+        let (swap_size, swap_mtime) = write_fixture(&agy_exe, &swapped, stamp_ms);
+        assert_eq!(
+            swap_size, orig_size,
+            "fixture must not change the file size"
+        );
+        assert_eq!(
+            swap_mtime, orig_mtime,
+            "fixture must not change the file mtime"
+        );
+        assert_ne!(
+            crate::hash_file(&agy_exe).unwrap(),
+            cache_body["agy_sha256"].as_str().unwrap(),
+            "swap must change the SHA-256"
+        );
+        assert!(
+            !crate::control::usage::canary_cache_hit_for_test(
+                &state_dir, &agy_exe, CORE_PID, CORE_TICKS, APP_PORT, now_ms,
+            ),
+            "same (size, mtime) but different bytes must never hit the canary cache"
+        );
+
+        // Restoring the original bytes reappears as a hit, proving the mismatch is content-driven.
+        write_fixture(&agy_exe, &original, stamp_ms);
+        assert!(crate::control::usage::canary_cache_hit_for_test(
+            &state_dir, &agy_exe, CORE_PID, CORE_TICKS, APP_PORT, now_ms,
+        ));
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn r05_f02_canary_cache_cheap_gates_and_malformed_entries_fail_closed() {
+        let root = fixture_dir("gates");
+        let state_dir = root.join("data").join("usage");
+        fs::create_dir_all(&state_dir).unwrap();
+        let agy_exe = root.join("agy.exe");
+        let bytes: Vec<u8> = (0..512u32).map(|i| (i & 0xff) as u8).collect();
+        write_fixture(&agy_exe, &bytes, 1_700_000_600_000);
+        let cache_body = write_cache_for_exe(&state_dir, &agy_exe);
+        let sha = cache_body["agy_sha256"].as_str().unwrap().to_string();
+
+        let hit = |pid: u32, ticks: u64, port: u16, now_ms: u64| {
+            crate::control::usage::canary_cache_hit_for_test(
+                &state_dir, &agy_exe, pid, ticks, port, now_ms,
+            )
+        };
+        assert!(hit(CORE_PID, CORE_TICKS, APP_PORT, VERIFIED_AT_MS + 1));
+        // Cheap gates reject before the content hash is even read.
+        assert!(!hit(CORE_PID + 1, CORE_TICKS, APP_PORT, VERIFIED_AT_MS + 1));
+        assert!(!hit(CORE_PID, CORE_TICKS + 1, APP_PORT, VERIFIED_AT_MS + 1));
+        assert!(!hit(CORE_PID, CORE_TICKS, APP_PORT + 1, VERIFIED_AT_MS + 1));
+        assert!(!hit(CORE_PID, CORE_TICKS, APP_PORT, VERIFIED_AT_MS - 1));
+        assert!(!hit(
+            CORE_PID,
+            CORE_TICKS,
+            APP_PORT,
+            VERIFIED_AT_MS + super::QUOTA_CANARY_CACHE_TTL_MS + 1
+        ));
+        assert!(hit(
+            CORE_PID,
+            CORE_TICKS,
+            APP_PORT,
+            VERIFIED_AT_MS + super::QUOTA_CANARY_CACHE_TTL_MS
+        ));
+
+        // A legacy cache JSON carrying the removed `(size, mtime)` key still deserializes (unknown
+        // fields are ignored) and is keyed only by the SHA-256; the rest is unaffected.
+        let legacy = json!({
+            "agy_sha256": sha,
+            "agy_size": 512u64,
+            "agy_mtime_ms": 1_700_000_600_000u64,
+            "core_pid": CORE_PID,
+            "core_creation_ticks": CORE_TICKS,
+            "app_port": APP_PORT,
+            "verified_at_ms": VERIFIED_AT_MS,
+        });
+        write_cache_json(&state_dir, legacy);
+        assert!(hit(CORE_PID, CORE_TICKS, APP_PORT, VERIFIED_AT_MS + 1));
+
+        // Malformed hash shapes and corrupt JSON fail closed (cache rejected, canary re-runs).
+        for bad_sha in [
+            String::new(),
+            "deadbeef".to_string(),
+            sha.to_uppercase(),
+            format!("{sha}00"),
+            "z".repeat(64),
+        ] {
+            write_cache_json(
+                &state_dir,
+                json!({
+                    "agy_sha256": bad_sha,
+                    "core_pid": CORE_PID,
+                    "core_creation_ticks": CORE_TICKS,
+                    "app_port": APP_PORT,
+                    "verified_at_ms": VERIFIED_AT_MS,
+                }),
+            );
+            assert!(!hit(CORE_PID, CORE_TICKS, APP_PORT, VERIFIED_AT_MS + 1));
+        }
+        fs::write(
+            state_dir.join(super::QUOTA_CANARY_CACHE_FILENAME),
+            b"{not-json",
+        )
+        .unwrap();
+        assert!(!hit(CORE_PID, CORE_TICKS, APP_PORT, VERIFIED_AT_MS + 1));
+
+        // Missing cache, missing or unreadable executable and a zero `core_creation_ticks` all miss.
+        fs::remove_file(state_dir.join(super::QUOTA_CANARY_CACHE_FILENAME)).unwrap();
+        assert!(!hit(CORE_PID, CORE_TICKS, APP_PORT, VERIFIED_AT_MS + 1));
+        let mut zero_body = cache_body.clone();
+        zero_body["core_creation_ticks"] = json!(0);
+        write_cache_json(&state_dir, zero_body);
+        assert!(!hit(CORE_PID, 0, APP_PORT, VERIFIED_AT_MS + 1));
+        write_cache_for_exe(&state_dir, &agy_exe);
+        fs::remove_file(&agy_exe).unwrap();
+        assert!(
+            !hit(CORE_PID, CORE_TICKS, APP_PORT, VERIFIED_AT_MS + 1),
+            "unreadable executable must fail closed"
+        );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Drives the exact shared production decision and observes its reusable hash, the
+    /// one-shot cache read on stale cheap gates, and the `force_canary` no-cache-read path.
+    #[test]
+    fn r05_f02_shared_decision_reuses_hash_and_force_canary_never_reads_cache() {
+        let root = fixture_dir("decision");
+        let state_dir = root.join("data").join("usage");
+        fs::create_dir_all(&state_dir).unwrap();
+        let agy_exe = root.join("agy.exe");
+        let bytes: Vec<u8> = (0..1024u32)
+            .map(|i| (i.wrapping_mul(11) & 0xff) as u8)
+            .collect();
+        write_fixture(&agy_exe, &bytes, 1_700_000_700_000);
+        write_cache_for_exe(&state_dir, &agy_exe);
+        let sha = crate::hash_file(&agy_exe).unwrap();
+        let now_ms = VERIFIED_AT_MS + 30_000;
+
+        // Production path: a hit reports the hash it computed, matching the executable's
+        // content identity, so the caller never needs to hash the file again.
+        let hit = crate::control::usage::canary_cache_decision_for_test(
+            &state_dir, &agy_exe, CORE_PID, CORE_TICKS, APP_PORT, now_ms, false,
+        );
+        assert!(hit.hit, "fresh matching identity must hit");
+        assert_eq!(
+            hit.agy_sha256.as_deref(),
+            Some(sha.as_str()),
+            "a hit must expose the hash it computed for reuse"
+        );
+
+        // `force_canary` must not read the cache at all, so a force decision is a clean miss
+        // even while a perfectly valid cache file is present.
+        let forced = crate::control::usage::canary_cache_decision_for_test(
+            &state_dir, &agy_exe, CORE_PID, CORE_TICKS, APP_PORT, now_ms, true,
+        );
+        assert!(!forced.hit, "force_canary must never reuse the cache");
+        assert_eq!(forced.agy_sha256, None, "force_canary must not hash");
+
+        // A stale cheap gate (wrong port) must also avoid hashing; a decision from the wrapper
+        // reports no hash because the comparison stage was never reached.
+        let stale = crate::control::usage::canary_cache_decision_for_test(
+            &state_dir,
+            &agy_exe,
+            CORE_PID,
+            CORE_TICKS,
+            APP_PORT + 1,
+            now_ms,
+            false,
+        );
+        assert!(!stale.hit);
+        assert_eq!(stale.agy_sha256, None, "cheap-gate failure must not hash");
+
+        // The wrapper and the production path share one evaluator, so a corrupt cache that the
+        // wrapper rejects is rejected by the same shared decision, not a parallel copy.
+        fs::write(
+            state_dir.join(super::QUOTA_CANARY_CACHE_FILENAME),
+            b"{broken",
+        )
+        .unwrap();
+        let corrupt = crate::control::usage::canary_cache_decision_for_test(
+            &state_dir, &agy_exe, CORE_PID, CORE_TICKS, APP_PORT, now_ms, false,
+        );
+        assert!(!corrupt.hit);
+        assert_eq!(corrupt.agy_sha256, None);
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Drives the production `Context::decide_canary_cache` method (the exact call
+    /// `probe_quota_cli_exec` makes) against a fixture root, so a shortcut reintroduced only at
+    /// the production call site is caught by this test rather than only by the wrapper.
+    #[test]
+    fn r05_f02_context_production_decision_rejects_swap_and_reuses_hash() {
+        let (dir, context) = setup_root();
+        let root = dir.path();
+        let state_dir = root.join("data").join("usage");
+        fs::create_dir_all(&state_dir).unwrap();
+        let agy_exe = root.join("agy.exe");
+        let original: Vec<u8> = (0..2048u32)
+            .map(|i| (i.wrapping_mul(29) & 0xff) as u8)
+            .collect();
+        let mut swapped = original.clone();
+        swapped[1024] ^= 0xff;
+        let stamp_ms = 1_700_000_800_000u64;
+        write_fixture(&agy_exe, &original, stamp_ms);
+        write_cache_for_exe(&state_dir, &agy_exe);
+        let sha = crate::hash_file(&agy_exe).unwrap();
+        let now_ms = VERIFIED_AT_MS + 45_000;
+
+        // The production method hits and returns the hash it computed for reuse.
+        let hit = context.decide_canary_cache(CanaryCacheQuery {
+            state_dir: &state_dir,
+            agy_exe: &agy_exe,
+            core_pid: CORE_PID,
+            core_creation_ticks: CORE_TICKS,
+            app_port: APP_PORT,
+            now_ms,
+            force_canary: false,
+        });
+        assert!(hit.hit, "production decision must hit a matching cache");
+        assert_eq!(hit.agy_sha256.as_deref(), Some(sha.as_str()));
+
+        // Same-size, same-mtime payload swap: the production call site must miss and must not
+        // report a hash (cheap gates passed, so it hashed, but the comparison rejected it).
+        write_fixture(&agy_exe, &swapped, stamp_ms);
+        let swapped_decision = context.decide_canary_cache(CanaryCacheQuery {
+            state_dir: &state_dir,
+            agy_exe: &agy_exe,
+            core_pid: CORE_PID,
+            core_creation_ticks: CORE_TICKS,
+            app_port: APP_PORT,
+            now_ms,
+            force_canary: false,
+        });
+        assert!(
+            !swapped_decision.hit,
+            "production decision must reject a same-(size, mtime) byte swap"
+        );
+        assert_eq!(
+            swapped_decision.agy_sha256.as_deref(),
+            Some(crate::hash_file(&agy_exe).unwrap().as_str()),
+            "the production path must still expose the hash it computed"
+        );
+
+        // `force_canary` at the production method never reuses the cache.
+        write_fixture(&agy_exe, &original, stamp_ms);
+        let forced = context.decide_canary_cache(CanaryCacheQuery {
+            state_dir: &state_dir,
+            agy_exe: &agy_exe,
+            core_pid: CORE_PID,
+            core_creation_ticks: CORE_TICKS,
+            app_port: APP_PORT,
+            now_ms,
+            force_canary: true,
+        });
+        assert!(!forced.hit);
+        assert_eq!(forced.agy_sha256, None);
+
+        fs::remove_dir_all(root).unwrap();
+    }
 }

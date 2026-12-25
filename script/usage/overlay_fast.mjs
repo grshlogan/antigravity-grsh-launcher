@@ -161,7 +161,16 @@ export function closePersistentUsageStore(stateDir = null) {
 export function resetOverlayFastCache(stateDir = null) {
   if (stateDir) {
     const key = normalizeStateKey(stateDir);
-    overlayCacheByDir.delete(key);
+    // Snapshot entries are stored per session as `${key}::${preferredSessionId || ''}`. Delete
+    // every entry belonging to exactly this normalized directory, including the empty-ID entry,
+    // so invalidation never depends on an index write changing the dirty signature.
+    const entryPrefix = `${key}::`;
+    for (const cacheKey of [...overlayCacheByDir.keys()]) {
+      if (cacheKey.startsWith(entryPrefix)) {
+        overlayCacheByDir.delete(cacheKey);
+      }
+    }
+    // TTL profiles are stored under the bare normalized directory key.
     ttlProfileCacheByDir.delete(key);
     return;
   }

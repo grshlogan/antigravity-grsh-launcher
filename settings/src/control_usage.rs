@@ -58,10 +58,6 @@ static SOLO_WINDOW_SEQ: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 struct QuotaCanaryCache {
     agy_sha256: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    agy_size: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    agy_mtime_ms: Option<u64>,
     core_pid: u32,
     #[serde(default)]
     core_creation_ticks: u64,
@@ -69,16 +65,97 @@ struct QuotaCanaryCache {
     verified_at_ms: u64,
 }
 
-fn file_size_and_mtime_ms(path: &Path) -> Option<(u64, u64)> {
-    let meta = fs::metadata(path).ok()?;
-    let size = meta.len();
-    let mtime_ms = meta
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_millis() as u64;
-    Some((size, mtime_ms))
+/// Result of the single shared canary cache decision. `agy_sha256` is the hash computed during
+/// this lookup, when one was computed, so callers can reuse it instead of hashing the executable
+/// a second time. `hit` is only ever true for an exact `(core_pid, core_creation_ticks, app_port,
+/// agy.exe SHA-256)` match inside the `<= 6h` TTL (ADR-009); `(size, mtime)` is never identity.
+pub(crate) struct CanaryCacheDecision {
+    pub(crate) hit: bool,
+    pub(crate) agy_sha256: Option<String>,
+}
+
+/// Inputs for `evaluate_canary_cache`. Kept as one struct so the evaluator stays readable and
+/// cannot drift into ad-hoc positional variants between production and tests.
+struct CanaryCacheQuery<'a> {
+    state_dir: &'a Path,
+    agy_exe: &'a Path,
+    core_pid: u32,
+    core_creation_ticks: u64,
+    app_port: u16,
+    now_ms: u64,
+    force_canary: bool,
+}
+
+/// Runs the one canary cache decision used by production (`probe_quota_cli_exec`) and tests.
+///
+/// `load_cache_within_root` is the only way to read the cache: `probe_quota_cli_exec` passes a
+/// closure over `self.load_canary_cache` so the root-bound `reject_reparse` / `owned_path`
+/// guards stay in front of every read; tests pass their synthetic cache loader.
+///
+/// Order of operations:
+/// 1. `force_canary` never touches the cache or the executable hash;
+/// 2. the cache is read exactly once from the verified path; an absent or malformed entry
+///    fails closed without hashing;
+/// 3. the cheap core identity / port / TTL gates reject stale entries before any hash read;
+/// 4. only once the cheap gates pass is the executable hashed, exactly once, and compared by
+///    content identity via `canary_cache_matches`;
+/// 5. an unreadable executable fails closed: no hit, and the canary must re-run.
+fn evaluate_canary_cache(
+    load_cache_within_root: impl FnOnce(&Path) -> Option<QuotaCanaryCache>,
+    query: CanaryCacheQuery<'_>,
+) -> CanaryCacheDecision {
+    let mut decision = CanaryCacheDecision {
+        hit: false,
+        agy_sha256: None,
+    };
+    if query.force_canary {
+        return decision;
+    }
+    let Some(cache) = load_cache_within_root(query.state_dir) else {
+        return decision;
+    };
+    let cheap_gates_ok = cache.core_pid == query.core_pid
+        && cache.core_creation_ticks != 0
+        && cache.core_creation_ticks == query.core_creation_ticks
+        && cache.app_port == query.app_port
+        && query.now_ms >= cache.verified_at_ms
+        && query.now_ms.saturating_sub(cache.verified_at_ms) <= QUOTA_CANARY_CACHE_TTL_MS;
+    if !cheap_gates_ok {
+        return decision;
+    }
+    let Ok(hash) = crate::hash_file(query.agy_exe) else {
+        return decision;
+    };
+    decision.hit = canary_cache_matches(
+        &cache,
+        &hash,
+        query.core_pid,
+        query.core_creation_ticks,
+        query.app_port,
+        query.now_ms,
+    );
+    decision.agy_sha256 = Some(hash);
+    decision
+}
+
+/// ADR-009 canary cache key: `(core_pid, core_creation_ticks, app_port, agy.exe SHA-256)` with a
+/// `<= 6h` TTL. `(size, mtime)` is never trusted as a substitute for the SHA-256 content identity,
+/// and any change to the executable forces a fresh canary run instead of a cache hit.
+fn canary_cache_matches(
+    cache: &QuotaCanaryCache,
+    agy_sha256: &str,
+    core_pid: u32,
+    core_creation_ticks: u64,
+    app_port: u16,
+    now_ms: u64,
+) -> bool {
+    cache.agy_sha256 == agy_sha256
+        && cache.core_pid == core_pid
+        && cache.core_creation_ticks != 0
+        && cache.core_creation_ticks == core_creation_ticks
+        && cache.app_port == app_port
+        && now_ms >= cache.verified_at_ms
+        && now_ms.saturating_sub(cache.verified_at_ms) <= QUOTA_CANARY_CACHE_TTL_MS
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1167,6 +1244,20 @@ impl Context {
         {
             return None;
         }
+        Self::load_canary_cache_at(state_dir)
+    }
+
+    /// Runs the single shared canary cache decision with the real root-bound cache loader
+    /// (`load_canary_cache` keeps `reject_reparse` / `owned_path` in front of every read).
+    /// `probe_quota_cli_exec` and the canary cache regressions both go through this method.
+    fn decide_canary_cache(&self, query: CanaryCacheQuery<'_>) -> CanaryCacheDecision {
+        evaluate_canary_cache(|state_dir| self.load_canary_cache(state_dir), query)
+    }
+
+    /// Reads and validates the canary cache JSON without needing a `Context`. The caller keeps
+    /// the root-bound guards (`reject_reparse`, `owned_path`) in `load_canary_cache`.
+    fn load_canary_cache_at(state_dir: &Path) -> Option<QuotaCanaryCache> {
+        let path = state_dir.join(QUOTA_CANARY_CACHE_FILENAME);
         let mut file = fs::File::open(&path).ok()?;
         let mut bytes = Vec::new();
         use std::io::Read;
@@ -3183,36 +3274,26 @@ impl Context {
         let state_dir = self.usage_state_dir()?;
         let app_port = self.effective.proxy.app_port;
         let now_before_canary = io::now_ms();
-        let current_meta = file_size_and_mtime_ms(agy_exe);
-        let mut agy_sha256: Option<String> = None;
-        let canary_cached_ok = !force_canary
-            && self.load_canary_cache(&state_dir).is_some_and(|cache| {
-                let meta_valid = cache.core_pid == core_pid
-                    && cache.core_creation_ticks != 0
-                    && cache.core_creation_ticks == core_creation_ticks
-                    && cache.app_port == app_port
-                    && now_before_canary >= cache.verified_at_ms
-                    && now_before_canary.saturating_sub(cache.verified_at_ms)
-                        <= QUOTA_CANARY_CACHE_TTL_MS;
-                if !meta_valid {
-                    return false;
-                }
-                if let (Some((size, mtime_ms)), Some(c_size), Some(c_mtime)) =
-                    (current_meta, cache.agy_size, cache.agy_mtime_ms)
-                    && size == c_size
-                    && mtime_ms == c_mtime
-                {
-                    return true;
-                }
-                match crate::hash_file(agy_exe) {
-                    Ok(hash) => {
-                        let matched = cache.agy_sha256 == hash;
-                        agy_sha256 = Some(hash);
-                        matched
-                    }
-                    Err(_) => false,
-                }
-            });
+        // One shared canary cache decision. `force_canary` never reads the cache; otherwise the
+        // cache is read once from the verified owned/reparse path, the cheap core/port/TTL gates
+        // reject stale entries before any SHA-256 read, and a hit always re-verifies the
+        // executable's content hash; `(size, mtime)` is never accepted as identity (ADR-009).
+        // The one shared decision: `probe_quota_cli_exec` and the tests call the same
+        // `Context::decide_canary_cache` method, which wires the root-guarded cache loader into
+        // `evaluate_canary_cache`. `force_canary` never reads the cache; otherwise the cache is
+        // read once from the verified owned/reparse path, cheap gates reject stale entries
+        // before any SHA-256 read, and a hit re-verifies the executable's content hash.
+        let decision = self.decide_canary_cache(CanaryCacheQuery {
+            state_dir: &state_dir,
+            agy_exe,
+            core_pid,
+            core_creation_ticks,
+            app_port,
+            now_ms: now_before_canary,
+            force_canary,
+        });
+        let canary_cached_ok = decision.hit;
+        let agy_sha256: Option<String> = decision.agy_sha256;
 
         let portable_env_owned = if self.effective.portable.enabled {
             self.ensure_portable_dirs()?;
@@ -3338,21 +3419,15 @@ impl Context {
                     "未能证明 CLI 严格经受控回环代理且失败关闭；已拒绝直连风险。",
                 ));
             }
+            // The canary result is cached solely under the verified SHA-256 content identity.
             let verified_sha256 = match agy_sha256 {
                 Some(h) => h,
                 None => crate::hash_file(agy_exe)?,
             };
-            let (agy_size, agy_mtime_ms) =
-                match current_meta.or_else(|| file_size_and_mtime_ms(agy_exe)) {
-                    Some((s, m)) => (Some(s), Some(m)),
-                    None => (None, None),
-                };
             self.save_canary_cache(
                 &state_dir,
                 &QuotaCanaryCache {
                     agy_sha256: verified_sha256,
-                    agy_size,
-                    agy_mtime_ms,
                     core_pid,
                     core_creation_ticks,
                     app_port,
@@ -3482,6 +3557,57 @@ impl Context {
         drop(_ledger_lock);
         Ok(json!(self.build_ledger(&ledger)))
     }
+}
+
+/// Test wrapper around the production canary cache decision. It only locates and loads the
+/// synthetic cache file (no gate or comparison logic of its own) and otherwise runs the exact
+/// `evaluate_canary_cache` that `probe_quota_cli_exec` calls, including the `force_canary`
+/// short-circuit.
+#[cfg(test)]
+pub(super) fn canary_cache_hit_for_test(
+    state_dir: &Path,
+    agy_exe: &Path,
+    core_pid: u32,
+    core_creation_ticks: u64,
+    app_port: u16,
+    now_ms: u64,
+) -> bool {
+    canary_cache_decision_for_test(
+        state_dir,
+        agy_exe,
+        core_pid,
+        core_creation_ticks,
+        app_port,
+        now_ms,
+        false,
+    )
+    .hit
+}
+
+/// Same as `canary_cache_hit_for_test` but exposes the reusable hash and the `force_canary`
+/// path, so tests can observe everything the shared evaluator decided.
+#[cfg(test)]
+pub(super) fn canary_cache_decision_for_test(
+    state_dir: &Path,
+    agy_exe: &Path,
+    core_pid: u32,
+    core_creation_ticks: u64,
+    app_port: u16,
+    now_ms: u64,
+    force_canary: bool,
+) -> CanaryCacheDecision {
+    evaluate_canary_cache(
+        Context::load_canary_cache_at,
+        CanaryCacheQuery {
+            state_dir,
+            agy_exe,
+            core_pid,
+            core_creation_ticks,
+            app_port,
+            now_ms,
+            force_canary,
+        },
+    )
 }
 
 #[cfg(test)]

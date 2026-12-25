@@ -125,6 +125,8 @@ fn normal_dns_accepts_direct_resolvers_and_valid_uri_hosts() {
         "tls://dns.example.org:853#DIRECT",
         "https://dns.example.org/dns-query",
         "quic://[2001:db8::53]:853",
+        "198.19.0.1",
+        "198.19.0.2",
     ] {
         settings.hotspot.normal_dns = dns.into();
         assert!(settings.validate(root.path()).is_ok(), "{dns:?}");
@@ -173,13 +175,15 @@ fn normal_dns_rejects_bad_hosts_fragments_credentials_and_tun_loops() {
         "tls://host:65536",
         "https://host:0/path",
         "quic://[bad]:853",
-        "198.19.0.1",
-        "198.19.0.2",
-        "198.19.0.1:53#DIRECT",
-        "udp://198.19.0.2:53",
-        "https://198.19.0.1/dns-query",
-        "tls://198.19.0.2.",
-        "tcp://[::ffff:198.19.0.2]",
+        "198.18.0.1",
+        "198.18.0.2",
+        "198.18.0.1:53",
+        "198.18.0.1:53#DIRECT",
+        "udp://198.18.0.2:53",
+        "https://198.18.0.1/dns-query",
+        "tls://198.18.0.2.",
+        "tcp://[::ffff:198.18.0.1]",
+        "tcp://[::ffff:198.18.0.2]",
     ] {
         settings.hotspot.normal_dns = dns.into();
         let err = settings.validate(root.path()).expect_err(dns);

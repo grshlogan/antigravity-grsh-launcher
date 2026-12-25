@@ -419,7 +419,7 @@ fn hotspot_generated_sidecars_have_explicit_no_host_route_takeover() {
         assert_eq!(v["dns"]["listen"], format!("{HOTSPOT_TUN_IP}:53"));
         if mode == "proxy" {
             assert_eq!(v["dns"]["enhanced-mode"], "fake-ip");
-            assert_eq!(v["dns"]["fake-ip-range"], "198.18.0.1/16");
+            assert_eq!(v["dns"]["fake-ip-range"], HOTSPOT_FAKE_IP_RANGE);
         } else {
             assert_eq!(v["dns"]["enhanced-mode"], "redir-host");
             assert!(v["dns"].get("fake-ip-range").is_none());
@@ -442,6 +442,47 @@ fn hotspot_generated_sidecars_have_explicit_no_host_route_takeover() {
             assert_eq!(v["proxies"][0]["server"], "127.0.0.1");
             assert!(v["proxies"][0].get("password").is_none());
         }
+    }
+}
+
+#[test]
+fn r05_f01_hotspot_tun_dns_ssot_and_fake_ip_pool_invariants() {
+    use std::net::Ipv4Addr;
+    let tun_ip: Ipv4Addr = HOTSPOT_TUN_IP.parse().unwrap();
+    let dns_peer: Ipv4Addr = HOTSPOT_TUN_DNS_PEER.parse().unwrap();
+    assert_eq!(tun_ip, crate::config::HOTSPOT_TUN_IPV4);
+    assert_eq!(dns_peer, crate::config::HOTSPOT_TUN_DNS_PEER_IPV4);
+    assert_eq!(HOTSPOT_TUN_CIDR, format!("{HOTSPOT_TUN_IP}/30"));
+    assert_eq!(HOTSPOT_FAKE_IP_RANGE, format!("{HOTSPOT_TUN_IP}/16"));
+
+    // Verify Mihomo v1.19.34 fakeip.New() pool starts strictly past the reserved /30 (198.18.0.0..=198.18.0.3).
+    let tun_u32 = u32::from(tun_ip);
+    let net_u32 = tun_u32 & !0b11_u32;
+    let bcast_u32 = net_u32 | 0b11_u32;
+    let fake_first_u32 = u32::from(crate::config::HOTSPOT_FAKE_IP_FIRST);
+    assert_eq!(fake_first_u32, net_u32 + 4);
+    assert!(u32::from(tun_ip) < fake_first_u32);
+    assert!(u32::from(dns_peer) < fake_first_u32);
+    assert!(bcast_u32 < fake_first_u32);
+
+    let root = tempfile::tempdir().unwrap();
+    let mut settings = Settings::default();
+    for bad in [
+        "198.18.0.1",
+        "198.18.0.2",
+        "198.18.0.1:53",
+        "udp://198.18.0.2:53",
+        "tcp://[::ffff:198.18.0.1]",
+        "tcp://[::ffff:198.18.0.2]",
+    ] {
+        settings.hotspot.normal_dns = bad.into();
+        let err = settings.validate(root.path()).expect_err(bad);
+        assert_eq!(err.code, "CONFIG_INVALID", "{bad:?}");
+        assert_eq!(err.field, "hotspot.normal_dns", "{bad:?}");
+    }
+    for ok in ["223.5.5.5", "1.1.1.1", "198.19.0.1", "198.19.0.2"] {
+        settings.hotspot.normal_dns = ok.into();
+        assert!(settings.validate(root.path()).is_ok(), "{ok:?}");
     }
 }
 
