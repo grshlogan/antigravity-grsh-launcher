@@ -3463,3 +3463,257 @@ fn r03_f06_hidden_pool_input_ignored_and_solo_note_shows_live_error(cx: &mut Tes
     })
     .unwrap();
 }
+
+/// F03 regression: a single isolated point must survive both the plain and the min/max
+/// downsampled paint path, at any source length, without being dropped for lack of a segment.
+#[test]
+fn r05_f03_isolated_single_point_is_drawn_as_dot() {
+    use crate::usage_charts::{DecimatedPolylineOp, decimated_polyline_geometry};
+
+    // Exact (non-downsampled) single point.
+    let only = vec![(7usize, 42.0_f64, false)];
+    assert_eq!(
+        decimated_polyline_geometry(&only, 10),
+        vec![DecimatedPolylineOp::Dot(7, 42.0)]
+    );
+    // A single-vertex run after a real gap stays an isolated dot.
+    let after_gap = vec![(0usize, 1.0_f64, false), (5usize, 2.0_f64, true)];
+    assert_eq!(
+        decimated_polyline_geometry(&after_gap, 10),
+        vec![
+            DecimatedPolylineOp::Dot(0, 1.0),
+            DecimatedPolylineOp::Dot(5, 2.0)
+        ]
+    );
+
+    // Small series (n <= cols, no downsampling): a real None gap must still break the run so the
+    // painter never bridges it, while a single point around it stays a dot.
+    use crate::usage_charts::decimate_polyline_minmax_with_gaps;
+    let small: Vec<Option<f64>> =
+        vec![Some(1.0), Some(2.0), None, Some(3.0), None, None, Some(4.0)];
+    let dec = decimate_polyline_minmax_with_gaps(&small, 64);
+    assert_eq!(
+        dec,
+        vec![
+            (0, 1.0, false),
+            (1, 2.0, false),
+            (3, 3.0, true),
+            (6, 4.0, true),
+        ]
+    );
+    assert_eq!(
+        decimated_polyline_geometry(&dec, small.len()),
+        vec![
+            DecimatedPolylineOp::Move(0, 1.0),
+            DecimatedPolylineOp::Line(1, 2.0),
+            DecimatedPolylineOp::Dot(3, 3.0),
+            DecimatedPolylineOp::Dot(6, 4.0),
+        ]
+    );
+}
+
+/// F03 regression: multiple single-point runs mixed with multi-point runs each get their own
+/// geometry (dots for singletons, move/line runs for the rest) and never bridge a gap.
+#[test]
+fn r05_f03_mixed_single_and_multi_point_runs_do_not_bridge_gaps() {
+    use crate::usage_charts::{DecimatedPolylineOp, decimated_polyline_geometry};
+
+    // Run A: 2 points; Run B: 1 point; Run C: 3 points.
+    let pts = vec![
+        (0usize, 10.0_f64, false),
+        (1usize, 20.0_f64, false),
+        (4usize, 30.0_f64, true),
+        (8usize, 40.0_f64, true),
+        (9usize, 50.0_f64, false),
+        (10usize, 60.0_f64, false),
+    ];
+    assert_eq!(
+        decimated_polyline_geometry(&pts, 12),
+        vec![
+            DecimatedPolylineOp::Move(0, 10.0),
+            DecimatedPolylineOp::Line(1, 20.0),
+            DecimatedPolylineOp::Dot(4, 30.0),
+            DecimatedPolylineOp::Move(8, 40.0),
+            DecimatedPolylineOp::Line(9, 50.0),
+            DecimatedPolylineOp::Line(10, 60.0),
+        ]
+    );
+}
+
+/// F03 regression: a min/max downsampled contiguous run emits non-contiguous source indices; the
+/// geometry must still connect them (no `None` gap in the source means no break), and the
+/// downsampled vertex count must remain bounded.
+#[test]
+fn r05_f03_minmax_sparse_indices_without_gaps_stay_connected() {
+    use crate::usage_charts::{
+        DecimatedPolylineOp, decimate_polyline_minmax_with_gaps, decimated_polyline_geometry,
+    };
+
+    // 901 contiguous samples downsampled to 40 columns -> sparse indices (e.g. 0,22,45,...).
+    let values: Vec<Option<f64>> = (0..901)
+        .map(|i| Some((i as f64).sin() * 50.0 + 60.0))
+        .collect();
+    let dec = decimate_polyline_minmax_with_gaps(&values, 40);
+    assert!(
+        dec.len() <= 80,
+        "decimated count {} exceeds 2*cols",
+        dec.len()
+    );
+    assert!(
+        dec.iter().all(|&(_, _, gap)| !gap),
+        "contiguous run must never be flagged as a gap"
+    );
+    assert!(
+        dec.windows(2).all(|w| w[1].0.saturating_sub(w[0].0) >= 1),
+        "indices must be strictly increasing"
+    );
+    let ops = decimated_polyline_geometry(&dec, values.len());
+    assert!(matches!(ops.first(), Some(DecimatedPolylineOp::Move(_, _))));
+    assert!(
+        ops.iter()
+            .all(|op| !matches!(op, DecimatedPolylineOp::Dot(_, _))),
+        "a contiguous run is never split into single-vertex dots"
+    );
+    assert_eq!(
+        ops.iter()
+            .filter(|op| matches!(op, DecimatedPolylineOp::Line(_, _)))
+            .count(),
+        dec.len() - 1,
+        "every downsampled vertex after the first is connected"
+    );
+}
+
+/// F03 regression: the minimap's 720-column downsampling of a 721..1400 sample session (the old
+/// `total_len <= 1400` heuristic range) must keep connections and isolated dots intact.
+#[test]
+fn r05_f03_minimap_721_to_1400_triggers_no_bogus_break() {
+    use crate::usage_charts::{
+        DecimatedPolylineOp, decimate_polyline_minmax_with_gaps, decimated_polyline_geometry,
+    };
+
+    for total in [721usize, 900, 1200, 1400] {
+        let mut values: Vec<Option<f64>> = (0..total).map(|i| Some((i % 37) as f64)).collect();
+        // Isolated single-sample run surrounded by real gaps (indices 199..=201 are missing, so
+        // the 999.0 peak at 200 forms its own one-vertex run after downsampling).
+        values[100] = None;
+        values[101] = None;
+        values[199] = None;
+        values[200] = Some(999.0);
+        values[201] = None;
+        let dec = decimate_polyline_minmax_with_gaps(&values, 720);
+        assert!(dec.len() <= 1440);
+        let ops = decimated_polyline_geometry(&dec, total);
+        assert!(
+            ops.iter()
+                .any(|op| matches!(op, DecimatedPolylineOp::Dot(_, _))),
+            "isolated 999.0 sample at index 200 must render as a dot for total={total}"
+        );
+        assert!(
+            ops.iter()
+                .any(|op| matches!(op, DecimatedPolylineOp::Line(_, _))),
+            "the surrounding contiguous run must still draw connected segments"
+        );
+    }
+}
+
+/// F03 regression: a real `None` gap coexisting with a downsampled contiguous run must break
+/// exactly at the gap and continue connecting the sparse (non-gap) indices.
+#[test]
+fn r05_f03_real_gap_coexists_with_sparse_contiguous_run() {
+    use crate::usage_charts::{
+        DecimatedPolylineOp, decimate_polyline_minmax_with_gaps, decimated_polyline_geometry,
+    };
+
+    // 1000 samples: contiguous 0..=499, a 60-sample None gap, contiguous 560..=999.
+    let mut values: Vec<Option<f64>> = (0..1000)
+        .map(|i| {
+            if !(500..560).contains(&i) {
+                Some(i as f64)
+            } else {
+                None
+            }
+        })
+        .collect();
+    values[10] = None;
+    let dec = decimate_polyline_minmax_with_gaps(&values, 20);
+    let ops = decimated_polyline_geometry(&dec, values.len());
+    // Exactly one Move more than Dots => 2 sub-paths, one per side of the 60-sample gap.
+    let moves = ops
+        .iter()
+        .filter(|op| matches!(op, DecimatedPolylineOp::Move(_, _)))
+        .count();
+    let lines = ops
+        .iter()
+        .filter(|op| matches!(op, DecimatedPolylineOp::Line(_, _)))
+        .count();
+    assert_eq!(
+        moves, 2,
+        "the 60-sample gap must split into exactly two sub-paths"
+    );
+    assert!(lines >= 2, "both sides must draw connected segments");
+}
+
+/// F04 regression: the solo-window save/edit confirmation must format timestamps with the same
+/// local-timezone offset that the display (`format_solo_window_range`) uses, over negative and
+/// non-hour offsets and all bounded/unbounded/`fingerprint_zero` states.
+#[test]
+fn r05_f04_solo_window_confirm_uses_local_offset_like_display() {
+    use crate::usage_settings::{
+        format_datetime_compact_with_offset, format_datetime_full_with_offset,
+        format_solo_window_confirm_range_with_offset,
+    };
+
+    let start_ms = ag_settings::parse_flexible_datetime_ms("2026-12-22T02:30:00Z", 0)
+        .expect("valid UTC start");
+    let end_ms =
+        ag_settings::parse_flexible_datetime_ms("2026-12-22T05:00:00Z", 0).expect("valid UTC end");
+
+    for offset_min in [-300, -210, 0, 330, 480, 540, -660] {
+        // Bounded exact window.
+        let confirm = format_solo_window_confirm_range_with_offset(
+            "exact",
+            Some(start_ms),
+            Some(end_ms),
+            offset_min,
+        );
+        let display_start = format_datetime_full_with_offset(start_ms, offset_min);
+        let display_end = format_datetime_compact_with_offset(end_ms, offset_min);
+        assert!(
+            confirm.contains(&display_end),
+            "confirm `{confirm}` must contain the display end `{display_end}` at offset {offset_min}"
+        );
+        assert!(
+            confirm.contains(&format_datetime_compact_with_offset(start_ms, offset_min)),
+            "confirm `{confirm}` must use the same offset for the start at offset {offset_min}"
+        );
+        assert!(
+            !display_start.is_empty(),
+            "sanity: display start formatting is non-empty"
+        );
+
+        // Unbounded open window.
+        let open =
+            format_solo_window_confirm_range_with_offset("exact", Some(start_ms), None, offset_min);
+        assert!(open.contains("持续独享中"));
+        assert!(open.contains(&format_datetime_compact_with_offset(start_ms, offset_min)));
+
+        // fingerprint_zero + unbounded.
+        let fp_open = format_solo_window_confirm_range_with_offset(
+            "fingerprint_zero",
+            None,
+            None,
+            offset_min,
+        );
+        assert_eq!(fp_open, "指纹零点 – 持续独享中");
+
+        // fingerprint_zero with a bounded end.
+        let fp_end = format_solo_window_confirm_range_with_offset(
+            "fingerprint_zero",
+            None,
+            Some(end_ms),
+            offset_min,
+        );
+        assert!(fp_end.starts_with("指纹零点 – "));
+        assert!(fp_end.contains(&format_datetime_compact_with_offset(end_ms, offset_min)));
+    }
+}

@@ -533,6 +533,33 @@ pub fn format_solo_window_range(sw: &crate::model::UsageSoloWindow) -> String {
     )
 }
 
+/// Formats the solo-window save/edit confirmation range using the same local-timezone offset
+/// that [`format_solo_window_range`] uses for display, so a window just shown or edited in the
+/// modal is confirmed in the same timezone. `start_mode == "fingerprint_zero"` yields a
+/// `指纹零点` prefix and no start timestamp; `end_ms == None` means the window is still open.
+pub fn format_solo_window_confirm_range_with_offset(
+    start_mode: &str,
+    start_ms: Option<u64>,
+    end_ms: Option<u64>,
+    offset_min: i32,
+) -> String {
+    let prefix = if start_mode == "fingerprint_zero" {
+        "指纹零点"
+    } else {
+        ""
+    };
+    let start = start_ms
+        .filter(|_| start_mode != "fingerprint_zero")
+        .map(|sm| format_datetime_compact_with_offset(sm, offset_min));
+    let end = end_ms.map(|em| format_datetime_compact_with_offset(em, offset_min));
+    match (start, end) {
+        (Some(s), Some(e)) => format!("{s} – {e}"),
+        (Some(s), None) => format!("{s} – 持续独享中"),
+        (None, Some(e)) => format!("{prefix} – {e}"),
+        (None, None) => format!("{prefix} – 持续独享中"),
+    }
+}
+
 pub fn compute_solo_window_preset_with_offset(
     preset: &str,
     now_ms: u64,
@@ -2674,16 +2701,12 @@ impl ControlPanelView {
         obj.insert("note".into(), json!(note));
         let payload = Value::Object(obj);
 
-        let range_desc = match (start_ms, end_ms) {
-            (Some(sm), Some(em)) => format!(
-                "{} – {}",
-                format_utc8_datetime_compact(sm),
-                format_utc8_datetime_compact(em)
-            ),
-            (Some(sm), None) => format!("{} – 持续独享中", format_utc8_datetime_compact(sm)),
-            (None, Some(em)) => format!("指纹零点 – {}", format_utc8_datetime_compact(em)),
-            (None, None) => "指纹零点 – 持续独享中".to_string(),
-        };
+        let range_desc = format_solo_window_confirm_range_with_offset(
+            &modal.start_mode,
+            start_ms,
+            end_ms,
+            ag_settings::local_timezone_offset_minutes(),
+        );
         let summary_label = if is_edit {
             format!(
                 "已更新「{}」独享时段（{range_desc}）。",

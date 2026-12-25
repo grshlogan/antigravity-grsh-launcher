@@ -214,6 +214,140 @@ pub(crate) fn decimate_polyline_minmax(
     out
 }
 
+/// Per-pixel Min-Max decimation that also records whether an emitted vertex closes an empty
+/// source bucket (`gap = true`), i.e. a real `None` breakpoint in the source series rather than
+/// an index jump produced by min/max downsampling inside one contiguous run. Emitted pairs are
+/// `(index, value, gap)`; the first vertex of the series never carries `gap` so the caller can
+/// treat it as a run start.
+pub(crate) fn decimate_polyline_minmax_with_gaps(
+    values: &[Option<f64>],
+    max_columns: usize,
+) -> Vec<(usize, f64, bool)> {
+    let n = values.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let cols = max_columns.max(1);
+    if n <= cols {
+        // Small series are emitted verbatim; a real `None`/invalid sample still starts a new run
+        // so the painter never bridges a genuine breakpoint.
+        let mut out: Vec<(usize, f64, bool)> = Vec::with_capacity(n);
+        let mut broke = false;
+        for (i, raw) in values.iter().enumerate() {
+            if let Some(v) = raw.filter(|v| v.is_finite() && *v >= 0.0) {
+                out.push((i, v, broke));
+                broke = false;
+            } else {
+                broke = true;
+            }
+        }
+        return out;
+    }
+    let mut out: Vec<(usize, f64, bool)> = Vec::with_capacity(cols * 2);
+    // Prefix counts of invalid/missing samples so we can ask "is there any real breakpoint
+    // between two emitted vertices?" in O(1).
+    let mut invalid_prefix: Vec<usize> = Vec::with_capacity(n + 1);
+    invalid_prefix.push(0);
+    for raw in values {
+        let is_valid = raw.is_some_and(|v| v.is_finite() && v >= 0.0);
+        let prev = *invalid_prefix.last().unwrap_or(&0);
+        invalid_prefix.push(prev + usize::from(!is_valid));
+    }
+    let has_real_gap = |from: usize, to: usize| -> bool {
+        // Any invalid sample strictly after `from` and up to and including `to`.
+        to > from && invalid_prefix[to] > invalid_prefix[from]
+    };
+    let mut last_emitted_idx: Option<usize> = None;
+    for col in 0..cols {
+        let lo = col * n / cols;
+        let hi = ((col + 1) * n / cols).max(lo + 1).min(n);
+        let mut min_pt: Option<(usize, f64)> = None;
+        let mut max_pt: Option<(usize, f64)> = None;
+        for (i, raw) in values[lo..hi].iter().enumerate() {
+            if let Some(v) = raw.filter(|v| v.is_finite() && *v >= 0.0) {
+                let abs_i = lo + i;
+                if min_pt.is_none_or(|(_, mv)| v < mv) {
+                    min_pt = Some((abs_i, v));
+                }
+                if max_pt.is_none_or(|(_, mv)| v > mv) {
+                    max_pt = Some((abs_i, v));
+                }
+            }
+        }
+        let (Some(a), Some(b)) = (min_pt, max_pt) else {
+            continue;
+        };
+        // The first vertex emitted for this bucket carries the gap flag; the rest are within the
+        // same bucket and never start a break.
+        let first_gap = last_emitted_idx.is_some_and(|last| has_real_gap(last, a.0.min(b.0)));
+        if a.0 == b.0 {
+            out.push((a.0, a.1, first_gap));
+            last_emitted_idx = Some(a.0);
+        } else if a.0 < b.0 {
+            out.push((a.0, a.1, first_gap));
+            out.push((b.0, b.1, false));
+            last_emitted_idx = Some(b.0);
+        } else {
+            out.push((b.0, b.1, first_gap));
+            out.push((a.0, a.1, false));
+            last_emitted_idx = Some(a.0);
+        }
+    }
+    out
+}
+
+/// One rendered polyline primitive produced by [`decimated_polyline_geometry`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum DecimatedPolylineOp {
+    /// Start a new sub-path at the given vertex.
+    Move(usize, f64),
+    /// Extend the current sub-path to the given vertex.
+    Line(usize, f64),
+    /// Paint an isolated single-vertex run as a 4px dot.
+    Dot(usize, f64),
+}
+
+/// Pure geometry for [`paint_decimated_polyline`]: turns downsampled vertices plus an explicit
+/// `gap` flag per vertex into `Move`/`Line`/`Dot` operations without depending on `Window`.
+///
+/// A vertex with `gap == true` always starts a fresh sub-path (a real `None` breakpoint from the
+/// source series). A vertex with `gap == false` continues the current sub-path even when its
+/// index jumps by more than 1, because min/max downsampling of one contiguous run emits sparse
+/// source indices that must still be connected. Every run holding a single vertex is emitted as
+/// a `Dot` so isolated points are never dropped, independent of source length.
+pub(crate) fn decimated_polyline_geometry(
+    pts: &[(usize, f64, bool)],
+    total_len: usize,
+) -> Vec<DecimatedPolylineOp> {
+    if total_len == 0 || pts.is_empty() {
+        return Vec::new();
+    }
+    let mut ops: Vec<DecimatedPolylineOp> = Vec::with_capacity(pts.len());
+    let mut run: Vec<(usize, f64)> = Vec::new();
+    fn flush(ops: &mut Vec<DecimatedPolylineOp>, run: &mut Vec<(usize, f64)>) {
+        if run.is_empty() {
+            return;
+        }
+        if run.len() == 1 {
+            ops.push(DecimatedPolylineOp::Dot(run[0].0, run[0].1));
+        } else {
+            ops.push(DecimatedPolylineOp::Move(run[0].0, run[0].1));
+            for &(i, v) in run.iter().skip(1) {
+                ops.push(DecimatedPolylineOp::Line(i, v));
+            }
+        }
+        run.clear();
+    }
+    for &(i, v, gap) in pts {
+        if gap {
+            flush(&mut ops, &mut run);
+        }
+        run.push((i, v));
+    }
+    flush(&mut ops, &mut run);
+    ops
+}
+
 /// Formats epoch milliseconds as `YYYY-MM-DD HH:mm:ss` (UTC) without external crates.
 pub(crate) fn format_utc_timestamp(ts_ms: i64) -> String {
     if ts_ms <= 0 {
@@ -552,9 +686,15 @@ pub(crate) fn paint_hover_crosshair(
     ));
 }
 
+/// Paints a pre-decimated polyline. Each vertex carries an explicit `gap` flag from
+/// [`decimate_polyline_minmax_with_gaps`]: `true` marks a real `None` breakpoint in the source
+/// series (start a fresh sub-path, never bridge it), `false` means the vertex continues the
+/// current run even when its source index jumps more than 1 because min/max downsampling emits
+/// sparse indices within one contiguous run. Single-vertex runs are painted as 4px dots so
+/// isolated points are preserved at any source length.
 fn paint_decimated_polyline(
     bounds: Bounds<Pixels>,
-    pts: &[(usize, f64)],
+    pts: &[(usize, f64, bool)],
     total_len: usize,
     max_val: f64,
     stroke_width: f32,
@@ -587,35 +727,34 @@ fn paint_decimated_polyline(
         y0 + pad_y + (1.0 - ratio) * plot_h
     };
 
-    if pts.len() == 1 {
-        let (i, v) = pts[0];
-        window.paint_quad(fill(
-            Bounds::new(
-                point(px(x_at(i) - 2.0), px(y_at(v) - 2.0)),
-                size(px(4.), px(4.)),
-            ),
-            color,
-        ));
+    let ops = decimated_polyline_geometry(pts, total_len);
+    if ops.is_empty() {
         return;
     }
-
-    let mut builder = PathBuilder::stroke(px(stroke_width));
-    let mut in_run = false;
-    let mut run_points = 0usize;
-    let mut last_idx = 0usize;
-    for &(i, v) in pts {
-        let p = point(px(x_at(i)), px(y_at(v)));
-        if !in_run || i.saturating_sub(last_idx) > 1 && total_len <= 1400 {
-            builder.move_to(p);
-            in_run = true;
-        } else {
-            builder.line_to(p);
+    let mut stroke = PathBuilder::stroke(px(stroke_width));
+    let mut stroke_segments = 0usize;
+    for op in &ops {
+        match *op {
+            DecimatedPolylineOp::Move(i, v) => {
+                stroke.move_to(point(px(x_at(i)), px(y_at(v))));
+            }
+            DecimatedPolylineOp::Line(i, v) => {
+                stroke.line_to(point(px(x_at(i)), px(y_at(v))));
+                stroke_segments += 1;
+            }
+            DecimatedPolylineOp::Dot(i, v) => {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(x_at(i) - 2.0), px(y_at(v) - 2.0)),
+                        size(px(4.), px(4.)),
+                    ),
+                    color,
+                ));
+            }
         }
-        run_points += 1;
-        last_idx = i;
     }
-    if run_points >= 2
-        && let Ok(path) = builder.build()
+    if stroke_segments > 0
+        && let Ok(path) = stroke.build()
     {
         window.paint_path(path, color);
     }
@@ -998,10 +1137,12 @@ impl ControlPanelView {
                 .iter()
                 .filter_map(|v| *v)
                 .fold(10.0_f64, f64::max);
-            let ctx_decimated = Arc::from(decimate_polyline_minmax(
+            let ctx_decimated = Arc::from(decimate_polyline_minmax_with_gaps(
                 &prepared.ctx_vals[v_start..v_end],
                 decimate_max_cols,
             ));
+            let minimap_ctx_gaps =
+                Arc::from(decimate_polyline_minmax_with_gaps(&prepared.ctx_vals, 720));
             let ttft_decimated = Arc::from(decimate_polyline_minmax(
                 &prepared.ttft_vals[v_start..v_end],
                 decimate_max_cols,
@@ -1028,6 +1169,7 @@ impl ControlPanelView {
                     ttft_clipped,
                     max_tps,
                     ctx_decimated,
+                    minimap_ctx_gaps,
                     ttft_decimated,
                     tps_decimated,
                 });
@@ -1265,7 +1407,7 @@ impl ControlPanelView {
 
             let runs_arc = prepared.stage_runs.clone();
             let comp_arc = prepared.compaction_indices.clone();
-            let minimap_ctx_pts = prepared.minimap_ctx_decimated.clone();
+            let minimap_ctx_pts = vp_cache.minimap_ctx_gaps.clone();
             let full_ctx_max = prepared.full_ctx_max;
             let total_steps = prepared.step_len;
 
