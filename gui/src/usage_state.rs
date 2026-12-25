@@ -146,7 +146,9 @@ pub struct CachedCurvePrepared {
     pub tps_vals: Arc<[Option<f64>]>,
     pub compaction_indices: Arc<[usize]>,
     pub stage_runs: Arc<[(usize, usize, String)]>,
-    pub minimap_ctx_decimated: Arc<[(usize, f64)]>,
+    /// Minimap (720-column) context series emitted once per prepared curve, tagged with an
+    /// explicit real-gap flag so the painter can tell `None` breakpoints from index stride.
+    pub minimap_ctx_decimated: Arc<[(usize, f64, bool)]>,
     pub full_ctx_max: f64,
 }
 

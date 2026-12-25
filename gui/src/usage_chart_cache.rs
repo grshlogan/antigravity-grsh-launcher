@@ -75,8 +75,6 @@ pub struct CachedViewportCurves {
     /// Min/max downsampled context vertices, each tagged with an explicit real-gap flag so
     /// `paint_decimated_polyline` can distinguish `None` breakpoints from sparse indices.
     pub ctx_decimated: Arc<[(usize, f64, bool)]>,
-    /// Minimap (720-column) context vertices carrying the same real-gap flag.
-    pub minimap_ctx_gaps: Arc<[(usize, f64, bool)]>,
     pub ttft_decimated: Arc<[(usize, f64)]>,
     pub tps_decimated: Arc<[(usize, f64)]>,
 }

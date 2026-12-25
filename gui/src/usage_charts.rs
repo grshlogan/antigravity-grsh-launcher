@@ -214,11 +214,17 @@ pub(crate) fn decimate_polyline_minmax(
     out
 }
 
-/// Per-pixel Min-Max decimation that also records whether an emitted vertex closes an empty
-/// source bucket (`gap = true`), i.e. a real `None` breakpoint in the source series rather than
-/// an index jump produced by min/max downsampling inside one contiguous run. Emitted pairs are
-/// `(index, value, gap)`; the first vertex of the series never carries `gap` so the caller can
-/// treat it as a run start.
+/// Per-pixel Min-Max decimation that also records real breakpoints.
+///
+/// Emits `(index, value, gap)` where `gap == true` marks the first vertex of a run, i.e. there is
+/// a `None`/non-finite/negative sample earlier in the source that breaks it. The first vertex of
+/// the whole series never carries `gap`.
+///
+/// `None`/invalid samples start a new run both across buckets and *inside* a bucket: each bucket
+/// is split into its maximal valid runs and each run gets its own in-order min/max. A run of one
+/// sample contributes that single vertex; a flat multi-sample run still emits distinct min/max
+/// indices (a genuinely single sample emits one vertex). Output stays `O(cols + runs)` and
+/// `<= 2 * cols` for contiguous data.
 pub(crate) fn decimate_polyline_minmax_with_gaps(
     values: &[Option<f64>],
     max_columns: usize,
@@ -244,53 +250,60 @@ pub(crate) fn decimate_polyline_minmax_with_gaps(
         return out;
     }
     let mut out: Vec<(usize, f64, bool)> = Vec::with_capacity(cols * 2);
-    // Prefix counts of invalid/missing samples so we can ask "is there any real breakpoint
-    // between two emitted vertices?" in O(1).
-    let mut invalid_prefix: Vec<usize> = Vec::with_capacity(n + 1);
-    invalid_prefix.push(0);
-    for raw in values {
-        let is_valid = raw.is_some_and(|v| v.is_finite() && v >= 0.0);
-        let prev = *invalid_prefix.last().unwrap_or(&0);
-        invalid_prefix.push(prev + usize::from(!is_valid));
-    }
-    let has_real_gap = |from: usize, to: usize| -> bool {
-        // Any invalid sample strictly after `from` and up to and including `to`.
-        to > from && invalid_prefix[to] > invalid_prefix[from]
-    };
-    let mut last_emitted_idx: Option<usize> = None;
+    // True once an invalid sample has been seen since the last emitted vertex, i.e. the next run
+    // starts a new sub-path. The very first vertex of the series never carries a gap.
+    let mut need_gap = false;
     for col in 0..cols {
         let lo = col * n / cols;
         let hi = ((col + 1) * n / cols).max(lo + 1).min(n);
-        let mut min_pt: Option<(usize, f64)> = None;
-        let mut max_pt: Option<(usize, f64)> = None;
-        for (i, raw) in values[lo..hi].iter().enumerate() {
-            if let Some(v) = raw.filter(|v| v.is_finite() && *v >= 0.0) {
-                let abs_i = lo + i;
-                if min_pt.is_none_or(|(_, mv)| v < mv) {
-                    min_pt = Some((abs_i, v));
-                }
-                if max_pt.is_none_or(|(_, mv)| v > mv) {
-                    max_pt = Some((abs_i, v));
+        let mut i = lo;
+        while i < hi {
+            let Some(v) = values[i].filter(|v| v.is_finite() && *v >= 0.0) else {
+                // An invalid sample closes the run; the next valid sample starts a new one.
+                need_gap = true;
+                i += 1;
+                continue;
+            };
+            // Collect this contiguous valid run [run_lo, run_hi) and its in-order min/max.
+            let run_lo = i;
+            let mut run_hi = i;
+            let mut min_pt: (usize, f64) = (i, v);
+            let mut max_pt: (usize, f64) = (i, v);
+            while run_hi < hi {
+                match values[run_hi].filter(|v| v.is_finite() && *v >= 0.0) {
+                    Some(rv) => {
+                        if rv < min_pt.1 {
+                            min_pt = (run_hi, rv);
+                        }
+                        if rv > max_pt.1 {
+                            max_pt = (run_hi, rv);
+                        }
+                        run_hi += 1;
+                    }
+                    None => break,
                 }
             }
-        }
-        let (Some(a), Some(b)) = (min_pt, max_pt) else {
-            continue;
-        };
-        // The first vertex emitted for this bucket carries the gap flag; the rest are within the
-        // same bucket and never start a break.
-        let first_gap = last_emitted_idx.is_some_and(|last| has_real_gap(last, a.0.min(b.0)));
-        if a.0 == b.0 {
-            out.push((a.0, a.1, first_gap));
-            last_emitted_idx = Some(a.0);
-        } else if a.0 < b.0 {
-            out.push((a.0, a.1, first_gap));
-            out.push((b.0, b.1, false));
-            last_emitted_idx = Some(b.0);
-        } else {
-            out.push((b.0, b.1, first_gap));
-            out.push((a.0, a.1, false));
-            last_emitted_idx = Some(a.0);
+            let starts_new_run = need_gap;
+            // Emit the run's min and max in source order, with the gap flag only on the first
+            // emitted vertex of the run. A flat run (all values equal, so min == max index) with
+            // more than one sample is still a multi-point run: emit its first and last vertex so
+            // it stays a line instead of collapsing into an isolated single-point Dot.
+            if min_pt.0 == max_pt.0 {
+                if run_hi - run_lo >= 2 {
+                    out.push((run_lo, v, starts_new_run));
+                    out.push((run_hi - 1, v, false));
+                } else {
+                    out.push((min_pt.0, min_pt.1, starts_new_run));
+                }
+            } else if min_pt.0 < max_pt.0 {
+                out.push((min_pt.0, min_pt.1, starts_new_run));
+                out.push((max_pt.0, max_pt.1, false));
+            } else {
+                out.push((max_pt.0, max_pt.1, starts_new_run));
+                out.push((min_pt.0, min_pt.1, false));
+            }
+            need_gap = false;
+            i = run_hi;
         }
     }
     out
@@ -554,7 +567,7 @@ fn build_prepared_curve_cache(
     let raw_full_ctx_max = peak_context.unwrap_or(0) as f64;
     let full_ctx_max = crate::usage_chart_cache::compute_context_y_ceiling(raw_full_ctx_max);
     let distinct_accounts = ordered_accounts.len();
-    let minimap_ctx_decimated = Arc::from(decimate_polyline_minmax(&ctx_vals, 720));
+    let minimap_ctx_decimated = Arc::from(decimate_polyline_minmax_with_gaps(&ctx_vals, 720));
 
     CachedCurvePrepared {
         session_id: session_id.to_string(),
@@ -1141,8 +1154,6 @@ impl ControlPanelView {
                 &prepared.ctx_vals[v_start..v_end],
                 decimate_max_cols,
             ));
-            let minimap_ctx_gaps =
-                Arc::from(decimate_polyline_minmax_with_gaps(&prepared.ctx_vals, 720));
             let ttft_decimated = Arc::from(decimate_polyline_minmax(
                 &prepared.ttft_vals[v_start..v_end],
                 decimate_max_cols,
@@ -1169,7 +1180,6 @@ impl ControlPanelView {
                     ttft_clipped,
                     max_tps,
                     ctx_decimated,
-                    minimap_ctx_gaps,
                     ttft_decimated,
                     tps_decimated,
                 });
@@ -1407,7 +1417,7 @@ impl ControlPanelView {
 
             let runs_arc = prepared.stage_runs.clone();
             let comp_arc = prepared.compaction_indices.clone();
-            let minimap_ctx_pts = vp_cache.minimap_ctx_gaps.clone();
+            let minimap_ctx_pts = prepared.minimap_ctx_decimated.clone();
             let full_ctx_max = prepared.full_ctx_max;
             let total_steps = prepared.step_len;
 

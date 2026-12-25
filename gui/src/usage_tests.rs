@@ -3637,7 +3637,9 @@ fn r05_f03_real_gap_coexists_with_sparse_contiguous_run() {
     values[10] = None;
     let dec = decimate_polyline_minmax_with_gaps(&values, 20);
     let ops = decimated_polyline_geometry(&dec, values.len());
-    // Exactly one Move more than Dots => 2 sub-paths, one per side of the 60-sample gap.
+    // Two real breaks exist (the None at index 10 and the 60-sample gap at 500..560), so the
+    // geometry must produce 3 sub-paths: [0..=9], [11..=499], [560..=999]. Each side stays
+    // connected across the sparse min/max indices.
     let moves = ops
         .iter()
         .filter(|op| matches!(op, DecimatedPolylineOp::Move(_, _)))
@@ -3647,8 +3649,8 @@ fn r05_f03_real_gap_coexists_with_sparse_contiguous_run() {
         .filter(|op| matches!(op, DecimatedPolylineOp::Line(_, _)))
         .count();
     assert_eq!(
-        moves, 2,
-        "the 60-sample gap must split into exactly two sub-paths"
+        moves, 3,
+        "both real breaks (index 10 None and the 60-sample gap) must split into 3 sub-paths"
     );
     assert!(lines >= 2, "both sides must draw connected segments");
 }
@@ -3716,4 +3718,93 @@ fn r05_f04_solo_window_confirm_uses_local_offset_like_display() {
         assert!(fp_end.starts_with("指纹零点 – "));
         assert!(fp_end.contains(&format_datetime_compact_with_offset(end_ms, offset_min)));
     }
+}
+
+/// F03 follow-up (same-bucket correctness): when one bucket holds several real runs separated by
+/// `None`, each run must keep its own min/max in source order instead of the bucket-wide min/max
+/// with a hard-coded `gap = false` on its second vertex. Counterexample from review:
+/// `[Some(1.0), None, Some(3.0), None, Some(2.0)]` with `max_columns = 1`.
+#[test]
+fn r05_f03_same_bucket_multiple_runs_keep_own_minmax() {
+    use crate::usage_charts::{
+        DecimatedPolylineOp, decimate_polyline_minmax_with_gaps, decimated_polyline_geometry,
+    };
+
+    let values: Vec<Option<f64>> = vec![Some(1.0), None, Some(3.0), None, Some(2.0)];
+    let dec = decimate_polyline_minmax_with_gaps(&values, 1);
+    assert_eq!(
+        dec,
+        vec![(0, 1.0, false), (2, 3.0, true), (4, 2.0, true)],
+        "three single-point runs must stay separate, each with its own min/max"
+    );
+    assert_eq!(
+        decimated_polyline_geometry(&dec, values.len()),
+        vec![
+            DecimatedPolylineOp::Dot(0, 1.0),
+            DecimatedPolylineOp::Dot(2, 3.0),
+            DecimatedPolylineOp::Dot(4, 2.0),
+        ],
+        "no line may connect across a real None gap"
+    );
+
+    // A two-sample run inside the same single bucket keeps both of its points connected.
+    let values2: Vec<Option<f64>> = vec![Some(1.0), None, Some(2.0), Some(5.0)];
+    let dec2 = decimate_polyline_minmax_with_gaps(&values2, 1);
+    assert_eq!(dec2, vec![(0, 1.0, false), (2, 2.0, true), (3, 5.0, false)]);
+    assert_eq!(
+        decimated_polyline_geometry(&dec2, values2.len()),
+        vec![
+            DecimatedPolylineOp::Dot(0, 1.0),
+            DecimatedPolylineOp::Move(2, 2.0),
+            DecimatedPolylineOp::Line(3, 5.0),
+        ]
+    );
+}
+
+/// F03 follow-up: a multi-point run sharing one bucket with a real gap emits min/max for each
+/// side of the gap (both sides at most 2 vertices), and a flat multi-sample run is still drawn
+/// as its two boundary vertices rather than collapsed to a single "source single point".
+#[test]
+fn r05_f03_same_bucket_multi_point_runs_with_gap_keep_bounds() {
+    use crate::usage_charts::{
+        DecimatedPolylineOp, decimate_polyline_minmax_with_gaps, decimated_polyline_geometry,
+    };
+
+    // One bucket (max_columns = 1) holding two multi-point runs: [5,5,6] and [5,5].
+    let values: Vec<Option<f64>> =
+        vec![Some(5.0), Some(5.0), Some(6.0), None, Some(5.0), Some(5.0)];
+    let dec = decimate_polyline_minmax_with_gaps(&values, 1);
+    assert_eq!(
+        dec,
+        vec![
+            (0, 5.0, false),
+            (2, 6.0, false),
+            (4, 5.0, true),
+            (5, 5.0, false),
+        ],
+        "both multi-point runs keep their own min/max on their own side of the gap"
+    );
+    assert_eq!(
+        decimated_polyline_geometry(&dec, values.len()),
+        vec![
+            DecimatedPolylineOp::Move(0, 5.0),
+            DecimatedPolylineOp::Line(2, 6.0),
+            DecimatedPolylineOp::Move(4, 5.0),
+            DecimatedPolylineOp::Line(5, 5.0),
+        ]
+    );
+
+    // A flat 4-sample run (all equal) is a multi-sample run, not a source single point: it must
+    // still emit two vertices (index 0 and index 3) and be drawn as a Move/Line pair, not a Dot.
+    let flat: Vec<Option<f64>> = vec![Some(5.0), Some(5.0), Some(5.0), Some(5.0)];
+    let flat_dec = decimate_polyline_minmax_with_gaps(&flat, 1);
+    assert_eq!(flat_dec, vec![(0, 5.0, false), (3, 5.0, false)]);
+    assert_eq!(
+        decimated_polyline_geometry(&flat_dec, flat.len()),
+        vec![
+            DecimatedPolylineOp::Move(0, 5.0),
+            DecimatedPolylineOp::Line(3, 5.0),
+        ],
+        "flat multi-sample run must not collapse into a single-point Dot"
+    );
 }
