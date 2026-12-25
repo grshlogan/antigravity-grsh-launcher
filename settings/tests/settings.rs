@@ -405,10 +405,16 @@ fn normal_dns_legacy_default_and_atomic_update_preserve_comments() {
         load(dir.path()).unwrap().settings.hotspot.normal_dns,
         "192.0.2.54:53#DIRECT"
     );
-    let rejected = update("198.19.0.1:53");
-    assert!(!rejected.ok);
-    assert_eq!(rejected.error.unwrap().field, "hotspot.normal_dns");
-    assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+    for bad in [
+        "198.18.0.1:53",
+        "udp://198.18.0.2:53",
+        "tcp://[::ffff:198.18.0.1]",
+    ] {
+        let rejected = update(bad);
+        assert!(!rejected.ok, "expected rejection for {bad}");
+        assert_eq!(rejected.error.unwrap().field, "hotspot.normal_dns");
+        assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+    }
 }
 
 #[test]

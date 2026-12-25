@@ -12,10 +12,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) const HOTSPOT_TUN_IP: &str = "198.18.0.1";
-pub(crate) const HOTSPOT_TUN_CIDR: &str = "198.18.0.1/30";
-pub(crate) const HOTSPOT_TUN_DNS_PEER: &str = "198.18.0.2";
-pub(crate) const HOTSPOT_TUN_MTU: u16 = 1500;
+pub(crate) use crate::config::{
+    HOTSPOT_FAKE_IP_RANGE, HOTSPOT_TUN_CIDR, HOTSPOT_TUN_DNS_PEER, HOTSPOT_TUN_IP, HOTSPOT_TUN_MTU,
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub(crate) struct HotspotDiagnostics {
@@ -101,7 +100,8 @@ pub(crate) fn sidecar_config(settings: &Settings, options: &Hotspot, secret: &st
             "listen": format!("{HOTSPOT_TUN_IP}:53"),
             "ipv6": false,
             "enhanced-mode": "fake-ip",
-            "fake-ip-range": "198.18.0.1/16",
+            // Mihomo v1.19.34 derives TUN /30 from this prefix and starts fake-ip pool at `.4` (see config.rs).
+            "fake-ip-range": HOTSPOT_FAKE_IP_RANGE,
             "nameserver": [nameserver]
         })
     } else {
