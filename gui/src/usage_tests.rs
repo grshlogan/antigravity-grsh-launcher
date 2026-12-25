@@ -1007,7 +1007,7 @@ fn headless_usage_accounts_family_pool_modals_and_pinned_footers_render_and_disp
         .map(|(name, _)| name.clone())
         .collect();
     assert!(recorded_actions.contains(&"GetUsageDashboard".to_string()));
-    assert!(recorded_actions.contains(&"GetUsageLedger".to_string()));
+    assert!(!recorded_actions.contains(&"GetUsageLedger".to_string()));
     assert!(recorded_actions.contains(&"ProbeUsageQuotaCli".to_string()));
 }
 
@@ -3264,6 +3264,121 @@ fn r03_f02_and_f06_display_share_and_manual_reference_fit_meta() {
     assert!((resolved_other.others_est_pct - 0.0).abs() < 1e-9);
     assert_eq!(resolved_other.level, "warn");
     assert!(!resolved_other.truncated_by_pool_cap);
+}
+
+#[test]
+fn r04_f01_non_utc8_solo_window_preset_and_edit_roundtrip_symmetry() {
+    use crate::usage_settings::{
+        compute_solo_window_preset_with_offset, format_datetime_full_with_offset,
+    };
+    let now_ms =
+        ag_settings::parse_flexible_datetime_ms("2026-12-22T02:30:00Z", 0).expect("valid UTC");
+    for offset_min in [-300, 0, 330, 480, 540] {
+        let formatted = format_datetime_full_with_offset(now_ms, offset_min);
+        let parsed = ag_settings::parse_flexible_datetime_ms(&formatted, offset_min)
+            .expect("formatted local datetime must parse back cleanly");
+        assert_eq!(
+            parsed, now_ms,
+            "offset={offset_min} roundtrip mismatch: {formatted}"
+        );
+
+        let (s2, e2, _) = compute_solo_window_preset_with_offset("last_2h", now_ms, offset_min);
+        let ps2 = ag_settings::parse_flexible_datetime_ms(&s2, offset_min).unwrap();
+        let pe2 = ag_settings::parse_flexible_datetime_ms(&e2, offset_min).unwrap();
+        assert_eq!(pe2 - ps2, 2 * 3_600_000);
+        assert_eq!(pe2, now_ms);
+
+        let (sd, ed, _) = compute_solo_window_preset_with_offset("today_dawn", now_ms, offset_min);
+        let psd = ag_settings::parse_flexible_datetime_ms(&sd, offset_min).unwrap();
+        let ped = ag_settings::parse_flexible_datetime_ms(&ed, offset_min).unwrap();
+        assert_eq!(ped - psd, 5 * 3_600_000);
+    }
+}
+
+#[gpui_kit::test]
+fn b09_sessions_range_badge_and_550k_context_ceiling_ui(cx: &mut TestAppContext) {
+    let (mut dash, mut detail) = sample_mock_dashboard();
+    for pt in &mut detail.step_series {
+        pt.context_tokens = Some(pt.context_tokens.unwrap_or(0).min(321_200));
+    }
+    if let Some(last) = detail.step_series.last_mut() {
+        last.context_tokens = Some(321_200);
+    }
+    dash.sessions.iter_mut().for_each(|s| {
+        s.current_context = s.current_context.min(321_200);
+    });
+    let dash_clone = dash.clone();
+    let detail_clone = detail.clone();
+    let settings = ag_settings::Settings::default();
+
+    let (handle, view, _, _) =
+        open_headless_usage_panel_sized(cx, 1280.0, 960.0, move |action, _| match action {
+            "GetUsageDashboard" => Ok(json!({ "ok": true, "data": dash_clone })),
+            "GetUsageSession" => Ok(json!({ "ok": true, "data": detail_clone })),
+            "GetSettings" => Ok(json!({
+                "ok": true,
+                "data": {
+                    "requested": { "settings": settings, "revision": "rev-b09" },
+                    "effective": settings,
+                    "error": null,
+                    "pending_restart": false
+                }
+            })),
+            _ => Ok(json!({ "ok": true, "data": {} })),
+        });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("nav-usage-sessions", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            !view.read(cx).usage.sessions_filters_open,
+            "filters start collapsed"
+        );
+        let badge = window.find("usage-sessions-range-badge");
+        assert!(
+            badge.label().is_some_and(|l| l.contains("近 7 天")),
+            "collapsed Sessions header must show active range badge, got: {:?}",
+            badge.label()
+        );
+        let ceiling = window.find("usage-curve-ctx-ceiling");
+        let label = ceiling.label().unwrap_or_default().to_string();
+        assert!(
+            label.contains("321.2K") && label.contains("550"),
+            "context ceiling must use 550K baseline when peak < 550K, got: {label}"
+        );
+    })
+    .unwrap();
+
+    // Expanding peak above 550K scales Y-axis ceiling dynamically.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |panel, cx| {
+            if let Some(d) = panel.usage.session_detail.as_mut()
+                && let Some(last) = d.step_series.last_mut()
+            {
+                last.context_tokens = Some(620_000);
+            }
+            panel.usage.curve_cache = None;
+            panel.usage.viewport_curves_cache.borrow_mut().take();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        let label = window
+            .find("usage-curve-ctx-ceiling")
+            .label()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            label.contains("620.0K / 620.0K"),
+            "context ceiling must expand above 550K when step exceeds 550K, got: {label}"
+        );
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]

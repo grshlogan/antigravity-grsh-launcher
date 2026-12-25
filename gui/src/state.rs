@@ -47,7 +47,7 @@ pub enum ElevationDialog {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConnectionEntry {
     pub destination: String,
     pub network: String,
@@ -142,6 +142,7 @@ pub struct PanelState {
     pub chart_max_bytes: f64,
     pub tracker: RateTracker,
     pub history: VecDeque<(f64, f64)>,
+    pub(crate) traffic_series_cache: Vec<TrafficSample>,
 
     // Connections & filters
     pub connections: Vec<ConnectionEntry>,
@@ -203,6 +204,7 @@ impl Default for PanelState {
             chart_max_bytes: 1024.0,
             tracker: RateTracker::default(),
             history: VecDeque::new(),
+            traffic_series_cache: Self::build_traffic_series(&VecDeque::new()),
 
             connections: Vec::new(),
             search_query: String::new(),
@@ -487,32 +489,50 @@ impl PanelState {
         self.last_update = "等待核心连接".to_string();
         self.connections.clear();
         self.history.clear();
+        self.sync_traffic_series_cache();
     }
 
-    /// Applies a backend event. Returns `true` if the Overview proxy profile `Select`
-    /// needs to sync its items / selected index.
-    pub fn apply_event(&mut self, event: Event) -> bool {
+    /// Applies a backend event and reports `(sync_selects, ui_changed, connections_changed)`.
+    pub fn apply_event_changed(&mut self, event: Event) -> (bool, bool, bool) {
         match event {
-            Event::Status(Ok(updated)) => self.apply_status(updated),
+            Event::Status(Ok(updated)) => {
+                if self.status_known && !self.state_failed && self.status == updated {
+                    return (false, false, false);
+                }
+                let prev_conns = self.connections.clone();
+                let prev_online = self.monitor_online;
+                let sync_selects = self.apply_status(updated);
+                let conn_changed =
+                    prev_online != self.monitor_online || prev_conns != self.connections;
+                (sync_selects, true, conn_changed)
+            }
             Event::Status(Err(error)) => {
+                let prev_online = self.monitor_online;
+                let prev_non_empty = !self.connections.is_empty();
                 self.state_failed = true;
                 self.status_known = false;
                 self.notice_error = true;
                 self.notice_text = error;
                 self.clear_metrics();
                 self.status_badge_text = "状态读取失败".to_string();
-                false
+                (false, true, prev_online || prev_non_empty)
             }
             Event::Metrics(Ok(stats)) => {
+                let prev_conns = self.connections.clone();
+                let prev_online = self.monitor_online;
                 self.apply_metrics(stats);
                 if self.monitor_failed && !self.busy {
                     self.notice_error = false;
                     self.notice_text = "监控连接已恢复，正在显示实时数据。".to_string();
                 }
                 self.monitor_failed = false;
-                false
+                let conn_changed =
+                    prev_online != self.monitor_online || prev_conns != self.connections;
+                (false, true, conn_changed)
             }
             Event::Metrics(Err(error)) => {
+                let prev_online = self.monitor_online;
+                let prev_non_empty = !self.connections.is_empty();
                 self.monitor_failed = true;
                 self.clear_metrics();
                 self.tracker = RateTracker::default();
@@ -521,11 +541,16 @@ impl PanelState {
                     self.notice_error = true;
                     self.notice_text = error;
                 }
-                false
+                (false, true, prev_online || prev_non_empty)
             }
             Event::Version(version) => {
-                self.version_label = format!("Mihomo {version}");
-                false
+                let next = format!("Mihomo {version}");
+                if self.version_label == next {
+                    (false, false, false)
+                } else {
+                    self.version_label = next;
+                    (false, true, false)
+                }
             }
             Event::Finished {
                 message,
@@ -560,15 +585,22 @@ impl PanelState {
                     (None, false) => ("操作完成".to_string(), SemanticTone::Success),
                 };
                 self.push_activity(tag, tone, message);
-                false
+                (false, true, false)
             }
         }
+    }
+
+    /// Applies a backend event. Returns `true` if the Overview proxy profile `Select`
+    /// needs to sync its items / selected index.
+    pub fn apply_event(&mut self, event: Event) -> bool {
+        self.apply_event_changed(event).0
     }
 
     fn apply_status(&mut self, updated: CoreStatus) -> bool {
         if self.status.proxy_pid != updated.proxy_pid || !updated.api_ready {
             self.tracker = RateTracker::default();
             self.history.clear();
+            self.sync_traffic_series_cache();
         }
         let was_dirty = self.proxy_profile_dirty();
         let prev_ids = self.proxy_profile_ids.clone();
@@ -660,6 +692,7 @@ impl PanelState {
         while self.history.len() > MAX_TRAFFIC_SAMPLES {
             self.history.pop_front();
         }
+        self.sync_traffic_series_cache();
         let maximum = self
             .history
             .iter()
@@ -732,8 +765,8 @@ impl PanelState {
             .join("\n")
     }
 
-    pub fn traffic_series(&self) -> Vec<TrafficSample> {
-        let pad = MAX_TRAFFIC_SAMPLES.saturating_sub(self.history.len());
+    fn build_traffic_series(history: &VecDeque<(f64, f64)>) -> Vec<TrafficSample> {
+        let pad = MAX_TRAFFIC_SAMPLES.saturating_sub(history.len());
         let mut out = Vec::with_capacity(MAX_TRAFFIC_SAMPLES);
         for index in 0..pad {
             out.push(TrafficSample {
@@ -742,7 +775,7 @@ impl PanelState {
                 upload: 0.0,
             });
         }
-        for (offset, (up, down)) in self.history.iter().enumerate() {
+        for (offset, (up, down)) in history.iter().enumerate() {
             out.push(TrafficSample {
                 index: pad + offset,
                 download: *down,
@@ -750,6 +783,14 @@ impl PanelState {
             });
         }
         out
+    }
+
+    pub fn sync_traffic_series_cache(&mut self) {
+        self.traffic_series_cache = Self::build_traffic_series(&self.history);
+    }
+
+    pub fn traffic_series(&self) -> Vec<TrafficSample> {
+        self.traffic_series_cache.clone()
     }
 
     pub fn filtered_connections(&self) -> Vec<ConnectionEntry> {

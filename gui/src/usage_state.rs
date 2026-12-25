@@ -13,6 +13,7 @@ use crate::{
 };
 use gpui_kit::UniformListScrollHandle;
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
     time::{Duration, Instant},
@@ -138,14 +139,14 @@ pub struct CachedCurvePrepared {
     pub last_step_idx: i64,
     pub is_decode: bool,
     pub attribution_signature: u64,
-    pub ordered_accounts: Vec<String>,
+    pub ordered_accounts: Arc<[String]>,
     pub stats: CurveCacheStats,
     pub ctx_vals: Arc<[Option<f64>]>,
     pub ttft_vals: Arc<[Option<f64>]>,
     pub tps_vals: Arc<[Option<f64>]>,
-    pub step_accounts: Arc<[String]>,
     pub compaction_indices: Arc<[usize]>,
     pub stage_runs: Arc<[(usize, usize, String)]>,
+    pub minimap_ctx_decimated: Arc<[(usize, f64)]>,
     pub full_ctx_max: f64,
 }
 
@@ -478,6 +479,9 @@ pub struct UsagePageState {
     pub curve_viewport: SessionCurveViewport,
     pub curve_session_id: Option<String>,
     pub curve_cache: Option<CachedCurvePrepared>,
+    pub viewport_curves_cache: RefCell<Option<crate::usage_chart_cache::CachedViewportCurves>>,
+    pub overview_charts_cache: RefCell<crate::usage_chart_cache::CachedOverviewCharts>,
+    pub session_tree_cache: RefCell<Option<crate::usage_chart_cache::CachedSessionTree>>,
     pub banner: Option<(SemanticTone, String)>,
     pub last_cli_auth_required: bool,
     pub last_export_path: Option<String>,
@@ -575,6 +579,11 @@ impl UsagePageState {
             curve_viewport: SessionCurveViewport::default(),
             curve_session_id: None,
             curve_cache: None,
+            viewport_curves_cache: RefCell::new(None),
+            overview_charts_cache: RefCell::new(
+                crate::usage_chart_cache::CachedOverviewCharts::default(),
+            ),
+            session_tree_cache: RefCell::new(None),
             banner: None,
             last_cli_auth_required: false,
             last_export_path: None,

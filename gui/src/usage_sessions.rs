@@ -745,21 +745,19 @@ impl ControlPanelView {
         let req_aid = target_account_id.clone();
 
         cx.spawn(async move |this, cx| {
-            let reply = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut payload = json!({
-                        "session_id": req_sid,
-                        "account_id": req_aid,
-                    });
-                    if let Some(cascade) = cascade_subagents
-                        && let Some(obj) = payload.as_object_mut()
-                    {
-                        obj.insert("cascade_subagents".to_string(), json!(cascade));
-                    }
-                    dispatcher("AssignUsageSessionAccount", payload)
-                })
-                .await;
+            let reply = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
+                let mut payload = json!({
+                    "session_id": req_sid,
+                    "account_id": req_aid,
+                });
+                if let Some(cascade) = cascade_subagents
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    obj.insert("cascade_subagents".to_string(), json!(cascade));
+                }
+                dispatcher("AssignUsageSessionAccount", payload)
+            })
+            .await;
 
             let _ = this.update(cx, |panel, cx| {
                 panel.usage.action_busy = false;
@@ -833,9 +831,7 @@ impl ControlPanelView {
         let req_aid = target_account_id.clone();
 
         cx.spawn(async move |this, cx| {
-            let reply = cx
-                .background_executor()
-                .spawn(async move {
+            let reply = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
                     dispatcher(
                         "AssignUsageStepsAccount",
                         json!({
@@ -1064,18 +1060,16 @@ impl ControlPanelView {
         let dispatcher = self.settings_dispatcher.clone();
         let req_sid = sid.clone();
         cx.spawn(async move |this, cx| {
-            let reply = cx
-                .background_executor()
-                .spawn(async move {
-                    dispatcher(
-                        "RestoreUsageSessionAttribution",
-                        json!({
-                            "session_id": req_sid,
-                            "cascade_subagents": cascade_subagents,
-                        }),
-                    )
-                })
-                .await;
+            let reply = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
+                dispatcher(
+                    "RestoreUsageSessionAttribution",
+                    json!({
+                        "session_id": req_sid,
+                        "cascade_subagents": cascade_subagents,
+                    }),
+                )
+            })
+            .await;
 
             let _ = this.update(cx, |panel, cx| {
                 panel.usage.action_busy = false;
@@ -1167,24 +1161,22 @@ impl ControlPanelView {
         let req_note = note.clone();
 
         cx.spawn(async move |this, cx| {
-            let reply = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut payload = json!({
-                        "session_id": req_sid,
-                        "tags": req_tags,
-                        "note": req_note,
-                        "pinned": pinned,
-                        "exclude_from_totals": exclude,
-                    });
-                    if let Some(cascade) = cascade_subagents
-                        && let Some(obj) = payload.as_object_mut()
-                    {
-                        obj.insert("cascade_subagents".to_string(), json!(cascade));
-                    }
-                    dispatcher("SaveUsageSessionAnnotation", payload)
-                })
-                .await;
+            let reply = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
+                let mut payload = json!({
+                    "session_id": req_sid,
+                    "tags": req_tags,
+                    "note": req_note,
+                    "pinned": pinned,
+                    "exclude_from_totals": exclude,
+                });
+                if let Some(cascade) = cascade_subagents
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    obj.insert("cascade_subagents".to_string(), json!(cascade));
+                }
+                dispatcher("SaveUsageSessionAnnotation", payload)
+            })
+            .await;
 
             let _ = this.update(cx, |panel, cx| {
                 panel.usage.annotation_saving = false;
@@ -1685,24 +1677,6 @@ impl ControlPanelView {
             .value()
             .to_string();
         let total_count = self.usage.dashboard.sessions.len();
-        let filtered_rows: Vec<UsageSessionSummary> = filter_usage_sessions_v11(
-            &self.usage.dashboard.sessions,
-            &self.usage.filters,
-            &self.usage.ledger.accounts,
-        )
-        .into_iter()
-        .cloned()
-        .collect();
-        let filtered_count = filtered_rows.len();
-        let any_filter_active = !search_query.trim().is_empty()
-            || !self
-                .usage
-                .filters
-                .lifecycle_state
-                .eq_ignore_ascii_case("all")
-            || !self.usage.filters.tag.trim().is_empty()
-            || filtered_count != total_count;
-
         let detail_parent_id = self
             .usage
             .session_detail
@@ -1716,8 +1690,11 @@ impl ControlPanelView {
             .as_ref()
             .map(|d| d.subagents.as_slice())
             .unwrap_or(&[]);
-        let flat_rows = build_flat_session_tree(
-            &filtered_rows,
+        let tree_sig = crate::usage_chart_cache::session_tree_signature(
+            &self.usage.dashboard.sessions,
+            &search_query,
+            &self.usage.filters.lifecycle_state,
+            &self.usage.filters.tag,
             detail_parent_id,
             detail_subagents,
             &self.usage.subagent_roles_by_id,
@@ -1725,6 +1702,55 @@ impl ControlPanelView {
             &self.usage.collapsed_projects,
             &self.usage.expanded_session_trees,
         );
+        let (filtered_count, any_filter_active, flat_rows) = {
+            let mut cache = self.usage.session_tree_cache.borrow_mut();
+            let hit = cache
+                .as_ref()
+                .filter(|c| c.signature == tree_sig && c.total_count == total_count);
+            if let Some(c) = hit {
+                (
+                    c.filtered_count,
+                    c.any_filter_active,
+                    std::sync::Arc::clone(&c.flat_rows),
+                )
+            } else {
+                let filtered_rows: Vec<UsageSessionSummary> = filter_usage_sessions_v11(
+                    &self.usage.dashboard.sessions,
+                    &self.usage.filters,
+                    &self.usage.ledger.accounts,
+                )
+                .into_iter()
+                .cloned()
+                .collect();
+                let filtered_count = filtered_rows.len();
+                let any_filter_active = !search_query.trim().is_empty()
+                    || !self
+                        .usage
+                        .filters
+                        .lifecycle_state
+                        .eq_ignore_ascii_case("all")
+                    || !self.usage.filters.tag.trim().is_empty()
+                    || filtered_count != total_count;
+                let flat_rows: std::sync::Arc<[FlatSessionTreeRow]> =
+                    std::sync::Arc::from(build_flat_session_tree(
+                        &filtered_rows,
+                        detail_parent_id,
+                        detail_subagents,
+                        &self.usage.subagent_roles_by_id,
+                        self.usage.selected_session_id.as_deref(),
+                        &self.usage.collapsed_projects,
+                        &self.usage.expanded_session_trees,
+                    ));
+                *cache = Some(crate::usage_chart_cache::CachedSessionTree {
+                    signature: tree_sig,
+                    total_count,
+                    filtered_count,
+                    any_filter_active,
+                    flat_rows: std::sync::Arc::clone(&flat_rows),
+                });
+                (filtered_count, any_filter_active, flat_rows)
+            }
+        };
 
         let list_body = if total_count == 0 {
             v_flex()
@@ -2756,7 +2782,7 @@ impl ControlPanelView {
                     ))
                     .child(div().w(px(1.)).bg(palette.hairline).flex_shrink_0())
                     .child(Self::render_session_metric_tile(
-                        "缓存命中",
+                        "缓存命中（Token加权）",
                         hit_rate_text,
                         None,
                         true,

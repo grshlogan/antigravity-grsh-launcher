@@ -2008,7 +2008,7 @@ fn settings_firefox_delete_confirmation_relocate_and_missing_record_flows(cx: &m
 fn worker_channel_disconnect_clears_busy_and_allows_window_close_and_startup_error_stays_closeable(
     cx: &mut TestAppContext,
 ) {
-    let (tx, rx) = std::sync::mpsc::channel::<Event>();
+    let (tx, rx) = antigravity_panel::async_runtime::event_channel::<Event>();
     let settings = Settings::default();
     let settings_disp: SettingsDispatcher = Arc::new(move |action, _| match action {
         "GetSettings" => Ok(json!({
@@ -2054,8 +2054,10 @@ fn worker_channel_disconnect_clears_busy_and_allows_window_close_and_startup_err
     let (handle, view) = finish_open_window(cx, opening, "open worker disconnect test panel");
 
     // 1. Enter busy state via an action, verify window close is blocked.
-    tx.send(Event::Status(Ok(sample_online_status(false, false))))
-        .unwrap();
+    assert!(
+        tx.send(Event::Status(Ok(sample_online_status(false, false))))
+            .is_ok()
+    );
     cx.background_executor
         .advance_clock(std::time::Duration::from_millis(120));
     cx.run_until_parked();
@@ -3743,12 +3745,7 @@ fn accounts_page_auto_refreshes_ledger_after_next_due_grace_window(cx: &mut Test
             "GetUsageLedger" => {
                 let mut count = ledger_calls_clone.lock().unwrap();
                 *count += 1;
-                let data = if *count == 1 {
-                    &initial_ledger
-                } else {
-                    &updated_ledger
-                };
-                Ok(json!({ "ok": true, "data": data }))
+                Ok(json!({ "ok": true, "data": &updated_ledger }))
             }
             "GetSettings" => Ok(json!({
                 "ok": true,
@@ -3771,7 +3768,10 @@ fn accounts_page_auto_refreshes_ledger_after_next_due_grace_window(cx: &mut Test
     cx.run_until_parked();
 
     let count_after_load = *ledger_calls.lock().unwrap();
-    assert_eq!(count_after_load, 1);
+    assert_eq!(
+        count_after_load, 0,
+        "reload_usage_dashboard must consume embedded ledger instead of firing redundant GetUsageLedger"
+    );
 
     // Trigger quiet refresh past the grace buffer and verify next_due_ms advances.
     cx.update_window(handle, |_, window, cx| {
@@ -3783,7 +3783,7 @@ fn accounts_page_auto_refreshes_ledger_after_next_due_grace_window(cx: &mut Test
     .unwrap();
     cx.run_until_parked();
 
-    assert_eq!(*ledger_calls.lock().unwrap(), 2);
+    assert_eq!(*ledger_calls.lock().unwrap(), 1);
     cx.update_window(handle, |_, _, cx| {
         assert_eq!(
             view.read(cx)
@@ -4333,6 +4333,19 @@ fn disabling_app_module_reconciles_target_preset_and_cli_notice_clears(cx: &mut 
         assert!(
             window.try_find("cli-copied-notice").is_none(),
             "cli-copied-notice must auto-clear after 4s"
+        );
+
+        // R04-N01: Direct Settings tab click clears cli_copied_notice immediately.
+        window.click("btn-cli-copy-login", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("cli-copied-notice").is_some());
+        window.click(SettingsTab::General.id(), cx);
+        window.render_frame(cx);
+        window.click(SettingsTab::Components.id(), cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("cli-copied-notice").is_none(),
+            "direct Settings tab click must clear cli_copied_notice"
         );
     })
     .unwrap();

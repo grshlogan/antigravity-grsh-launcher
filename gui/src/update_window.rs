@@ -323,12 +323,10 @@ impl UpdateNotesWindow {
         let parent = self.parent.clone();
         let ver_for_req = target_ver.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    dispatcher("DismissUpdateVersion", json!({ "version": ver_for_req }))
-                })
-                .await;
+            let res = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
+                dispatcher("DismissUpdateVersion", json!({ "version": ver_for_req }))
+            })
+            .await;
 
             let _ = this.update_in(cx, |win, window, cx| {
                 win.busy = false;
@@ -387,15 +385,13 @@ impl UpdateNotesWindow {
         let dispatcher = self.settings_dispatcher.clone();
         let parent = self.parent.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    dispatcher(
-                        "UpdateSettings",
-                        json!({ "key": "update.auto_check", "value": false }),
-                    )
-                })
-                .await;
+            let res = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
+                dispatcher(
+                    "UpdateSettings",
+                    json!({ "key": "update.auto_check", "value": false }),
+                )
+            })
+            .await;
 
             let _ = this.update_in(cx, |win, _window, cx| {
                 win.busy = false;
@@ -850,9 +846,8 @@ impl ControlPanelView {
         let dispatcher = self.settings_dispatcher.clone();
         let current = env!("CARGO_PKG_VERSION").to_string();
         cx.spawn(async move |this, cx| {
-            let (settings_res, update_res) = cx
-                .background_executor()
-                .spawn(async move {
+            let (settings_res, update_res) =
+                crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
                     let s = dispatcher("GetSettings", json!({}));
                     let u = dispatcher("GetUpdateState", json!({ "current_version": current }));
                     (s, u)
@@ -961,9 +956,7 @@ impl ControlPanelView {
         let dispatcher = self.settings_dispatcher.clone();
         let current = env!("CARGO_PKG_VERSION").to_string();
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
+            let res = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
                     dispatcher(
                         "CheckAppUpdate",
                         json!({

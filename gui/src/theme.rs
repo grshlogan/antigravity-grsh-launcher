@@ -176,7 +176,7 @@ const PANEL_THEMES_JSON: &str = r##"{
 
 /// Semantic palette derived from the Quiet Precision Console Light/Dark token system.
 /// All raw color values live exclusively inside this theme module.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct PanelPalette {
     pub is_dark: bool,
     pub window_bg: Hsla,

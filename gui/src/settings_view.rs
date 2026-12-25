@@ -373,16 +373,15 @@ impl ControlPanelView {
         let root = self.root.clone();
         cx.spawn_in(window, async move |this, cx| {
             let (settings_res, integrity_res, profiles_res, proxy_profiles_res, components_res) =
-                cx.background_executor()
-                    .spawn(async move {
-                        let s = dispatcher("GetSettings", json!({}));
-                        let i = dispatcher("GetIntegrity", json!({ "scope": "all" }));
-                        let p = dispatcher("ListProfiles", json!({}));
-                        let pp = dispatcher("ListProxyProfiles", json!({}));
-                        let c = dispatcher("GetRuntimeComponents", json!({}));
-                        (s, i, p, pp, c)
-                    })
-                    .await;
+                crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
+                    let s = dispatcher("GetSettings", json!({}));
+                    let i = dispatcher("GetIntegrity", json!({ "scope": "all" }));
+                    let p = dispatcher("ListProfiles", json!({}));
+                    let pp = dispatcher("ListProxyProfiles", json!({}));
+                    let c = dispatcher("GetRuntimeComponents", json!({}));
+                    (s, i, p, pp, c)
+                })
+                .await;
 
             let _ = this.update_in(cx, |panel, window, cx| {
                 let saved_banner = (!clear_banner)
@@ -426,9 +425,7 @@ impl ControlPanelView {
 
         let dispatcher = self.settings_dispatcher.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { dispatcher("ValidateSettings", json!({})) })
+            let res = crate::async_runtime::spawn_blocking(cx.background_executor(), move || { dispatcher("ValidateSettings", json!({})) })
                 .await;
             let _ = this.update_in(cx, |panel, _window, cx| {
                 panel.settings.validating = false;
@@ -566,9 +563,8 @@ impl ControlPanelView {
                 let disp = dispatcher.clone();
                 let req_key = key.clone();
                 let req_val = value.clone();
-                let reply = cx
-                    .background_executor()
-                    .spawn(async move {
+                let reply =
+                    crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
                         disp(
                             "UpdateSettings",
                             json!({ "key": req_key, "value": req_val }),
@@ -622,16 +618,15 @@ impl ControlPanelView {
             // Reload authoritative settings after sequential commits while preserving failed drafts.
             let disp = dispatcher.clone();
             let (settings_res, integrity_res, profiles_res, proxy_profiles_res, components_res) =
-                cx.background_executor()
-                    .spawn(async move {
-                        let s = disp("GetSettings", json!({}));
-                        let i = disp("GetIntegrity", json!({ "scope": "all" }));
-                        let p = disp("ListProfiles", json!({}));
-                        let pp = disp("ListProxyProfiles", json!({}));
-                        let c = disp("GetRuntimeComponents", json!({}));
-                        (s, i, p, pp, c)
-                    })
-                    .await;
+                crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
+                    let s = disp("GetSettings", json!({}));
+                    let i = disp("GetIntegrity", json!({ "scope": "all" }));
+                    let p = disp("ListProfiles", json!({}));
+                    let pp = disp("ListProxyProfiles", json!({}));
+                    let c = disp("GetRuntimeComponents", json!({}));
+                    (s, i, p, pp, c)
+                })
+                .await;
 
             let _ = this.update_in(cx, |panel, window, cx| {
                 panel.settings.saving = None;
@@ -758,9 +753,7 @@ impl ControlPanelView {
 
         let dispatcher = self.settings_dispatcher.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let (trust_res, scan_res) = cx
-                .background_executor()
-                .spawn(async move {
+            let (trust_res, scan_res) = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
                     let t = dispatcher("TrustFiles", json!({ "scope": scope }));
                     let i = dispatcher("GetIntegrity", json!({ "scope": "all" }));
                     (t, i)
@@ -837,9 +830,7 @@ impl ControlPanelView {
         let dispatcher = self.settings_dispatcher.clone();
         let pid = profile_id.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { dispatcher("SelectProfile", json!({ "id": pid })) })
+            let res = crate::async_runtime::spawn_blocking(cx.background_executor(), move || { dispatcher("SelectProfile", json!({ "id": pid })) })
                 .await;
             let _ = this.update_in(cx, |panel, _, cx| {
                 panel.settings.profile_busy = false;
@@ -1210,10 +1201,10 @@ impl ControlPanelView {
         });
         let dispatcher = self.settings_dispatcher.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { dispatcher(action, payload) })
-                .await;
+            let res = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
+                dispatcher(action, payload)
+            })
+            .await;
             let _ = this.update_in(cx, |panel, _, cx| {
                 panel.settings.profile_busy = false;
                 match parse_envelope(res) {
@@ -1312,9 +1303,7 @@ impl ControlPanelView {
         let dispatcher = self.settings_dispatcher.clone();
         let root = self.root.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let (rename_res, settings_res) = cx
-                .background_executor()
-                .spawn(async move {
+            let (rename_res, settings_res) = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
                     let res = dispatcher("RenameProfile", payload);
                     let ok = res
                         .as_ref()
@@ -1497,9 +1486,7 @@ impl ControlPanelView {
         let dispatcher = self.settings_dispatcher.clone();
         let root = self.root.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let (delete_res, settings_res) = cx
-                .background_executor()
-                .spawn(async move {
+            let (delete_res, settings_res) = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
                     let res = dispatcher("DeleteProfile", payload);
                     let ok = res
                         .as_ref()
@@ -1647,9 +1634,8 @@ impl ControlPanelView {
         let dispatcher = self.settings_dispatcher.clone();
         let root = self.root.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let (reloc_res, settings_res) = cx
-                .background_executor()
-                .spawn(async move {
+            let (reloc_res, settings_res) =
+                crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
                     let res = dispatcher("RelocateProfile", payload);
                     let ok = res
                         .as_ref()
@@ -1827,9 +1813,7 @@ impl ControlPanelView {
         let dispatcher = self.settings_dispatcher.clone();
         let root = self.root.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let (reg_res, list_res, settings_res) = cx
-                .background_executor()
-                .spawn(async move {
+            let (reg_res, list_res, settings_res) = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
                     let res = dispatcher("RegisterProxyProfile", payload);
                     let ok = res
                         .as_ref()
@@ -1990,9 +1974,8 @@ impl ControlPanelView {
         let dispatcher = self.settings_dispatcher.clone();
         let root = self.root.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let (res, list_res, settings_res) = cx
-                .background_executor()
-                .spawn(async move {
+            let (res, list_res, settings_res) =
+                crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
                     let r = dispatcher("RenameProxyProfile", payload);
                     let ok = r
                         .as_ref()
@@ -2179,9 +2162,8 @@ impl ControlPanelView {
         let dispatcher = self.settings_dispatcher.clone();
         let root = self.root.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let (res, list_res, settings_res) = cx
-                .background_executor()
-                .spawn(async move {
+            let (res, list_res, settings_res) =
+                crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
                     let r = dispatcher("DeleteProxyProfile", payload);
                     let ok = r
                         .as_ref()
@@ -2277,9 +2259,8 @@ impl ControlPanelView {
         let dispatcher = self.settings_dispatcher.clone();
         let root = self.root.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let (res, list_res, settings_res) = cx
-                .background_executor()
-                .spawn(async move {
+            let (res, list_res, settings_res) =
+                crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
                     let r = dispatcher("SelectProxyProfile", json!({ "id": profile_id }));
                     let ok = r
                         .as_ref()
@@ -2380,12 +2361,10 @@ impl ControlPanelView {
 
         let dispatcher = self.settings_dispatcher.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(
-                    async move { dispatcher("InspectProxyProfile", json!({ "id": profile_id })) },
-                )
-                .await;
+            let res = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
+                dispatcher("InspectProxyProfile", json!({ "id": profile_id }))
+            })
+            .await;
 
             let _ = this.update_in(cx, |panel, _window, cx| {
                 if panel
@@ -2649,6 +2628,9 @@ impl ControlPanelView {
                             })
                             .focus_visible(|s| s.border_1().border_color(palette.accent))
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.settings.active_tab != tab {
+                                    this.clear_cli_copied_notice();
+                                }
                                 this.settings.active_tab = tab;
                                 if tab == SettingsTab::Components
                                     && !this.components.loaded

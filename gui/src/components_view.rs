@@ -271,10 +271,10 @@ impl ControlPanelView {
 
         let dispatcher = self.settings_dispatcher.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { dispatcher("GetRuntimeComponents", json!({})) })
-                .await;
+            let res = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
+                dispatcher("GetRuntimeComponents", json!({}))
+            })
+            .await;
 
             if let Some(entity) = this.upgrade() {
                 entity.update(cx, |panel, cx| {
@@ -302,9 +302,7 @@ impl ControlPanelView {
 
         let dispatcher = self.settings_dispatcher.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { dispatcher("VerifyRuntimeComponents", json!({})) })
+            let res = crate::async_runtime::spawn_blocking(cx.background_executor(), move || { dispatcher("VerifyRuntimeComponents", json!({})) })
                 .await;
 
             if let Some(entity) = this.upgrade() {
@@ -362,9 +360,8 @@ impl ControlPanelView {
         let req_id = id.clone();
         cx.spawn(async move |this, cx| {
             let disp_refresh = dispatcher.clone();
-            let (install_res, list_res) = cx
-                .background_executor()
-                .spawn(async move {
+            let (install_res, list_res) =
+                crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
                     let r = dispatcher("InstallRuntimeComponent", json!({ "id": req_id }));
                     let l = disp_refresh("GetRuntimeComponents", json!({}));
                     (r, l)
@@ -539,9 +536,7 @@ impl ControlPanelView {
         let req_id = id.clone();
         cx.spawn_in(window, async move |this, cx| {
             let disp_refresh = dispatcher.clone();
-            let (import_res, list_res) = cx
-                .background_executor()
-                .spawn(async move {
+            let (import_res, list_res) = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
                     let r = dispatcher(
                         "ImportRuntimeComponent",
                         json!({

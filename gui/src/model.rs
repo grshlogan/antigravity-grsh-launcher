@@ -251,7 +251,7 @@ pub struct UsageLedger {
     pub auto_probe_status: Option<UsageAutoProbeStatus>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ProxyPorts {
     #[serde(default)]
     pub firefox_port: u16,
@@ -411,7 +411,7 @@ impl CliIntegrationInfo {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct CoreStatus {
     #[serde(default)]
     pub proxy_running: bool,
@@ -600,7 +600,7 @@ pub struct ControlReply {
     pub status: Option<CoreStatus>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionSnapshot {
     #[serde(default)]
@@ -611,7 +611,7 @@ pub struct ConnectionSnapshot {
     pub connections: Option<Vec<Connection>>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Connection {
     #[serde(default)]
@@ -626,7 +626,7 @@ pub struct Connection {
     pub chains: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct Metadata {
     #[serde(default)]
     pub network: String,

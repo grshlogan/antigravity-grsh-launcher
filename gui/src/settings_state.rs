@@ -692,6 +692,9 @@ impl SettingsDraft {
         if keep_boot_mode {
             self.bootstrap_network_mode = old_boot_mode;
         }
+        if keep_mod_app || keep_mod_ff {
+            self.reconcile_default_targets_for_modules();
+        }
     }
 
     pub fn modules(&self) -> ag_settings::Modules {
@@ -2830,5 +2833,39 @@ mod tests {
                 .iter()
                 .any(|e| { e.key == "lifecycle.default_targets" && e.value == Ok(json!([])) })
         );
+    }
+
+    #[test]
+    fn r04_n02_apply_fresh_baseline_reconciles_preserved_module_targets() {
+        let mut draft = SettingsDraft {
+            module_app: false,
+            module_firefox: false,
+            default_targets: TargetPreset::AppOnly,
+            ..Default::default()
+        };
+        let fresh = SettingsDraft {
+            module_app: true,
+            module_firefox: false,
+            default_targets: TargetPreset::AppOnly,
+            ..Default::default()
+        };
+        draft.apply_fresh_baseline(&fresh, &["modules.app".to_string()]);
+        assert!(!draft.module_app);
+        assert_eq!(draft.default_targets, TargetPreset::CoreOnly);
+
+        let mut draft_ff = SettingsDraft {
+            module_app: false,
+            module_firefox: true,
+            default_targets: TargetPreset::AppAndFirefox,
+            ..Default::default()
+        };
+        let fresh_ff = SettingsDraft {
+            module_app: true,
+            module_firefox: true,
+            default_targets: TargetPreset::AppAndFirefox,
+            ..Default::default()
+        };
+        draft_ff.apply_fresh_baseline(&fresh_ff, &["modules.app".to_string()]);
+        assert_eq!(draft_ff.default_targets, TargetPreset::FirefoxOnly);
     }
 }
