@@ -58,6 +58,24 @@ import {
   computeTtlRemainingSec,
 } from './cache.mjs';
 import {
+  acquireUsageStore,
+  releaseUsageStore,
+  closePersistentUsageStore,
+  resetOverlayFastCache,
+  computeOverlayDirtySignature,
+  tryGetIdleOverlaySnapshot,
+  storeCachedOverlaySnapshot,
+  getPrevStatsSig,
+  getIndexFileSig,
+  applyCachedTtlToContext,
+  buildEnrichedLedgerFromStore,
+  writeAccountStatsFromAggSafe,
+  buildParentChildIndexFromMeta,
+  pickActiveSessionIdFromMeta,
+  getDescendantIdsFromMeta,
+  loadRecentSpeedRowsForWindow,
+} from './overlay_fast.mjs';
+import {
   PARSER_VERSION,
   OVERLAY_SNAPSHOT_FILENAME,
   ACCOUNT_STATS_FILENAME,
@@ -1322,6 +1340,18 @@ function scanConversationFiles(convDir, brainDir) {
       continue;
     }
 
+    let walMtimeMs = 0;
+    let walSizeBytes = 0;
+    try {
+      const walStat = fs.statSync(`${dbPath}-wal`);
+      if (walStat.isFile()) {
+        walMtimeMs = walStat.mtimeMs;
+        walSizeBytes = walStat.size;
+      }
+    } catch {
+      // WAL file optional.
+    }
+
     const transcriptPath = path.join(brainDir, sessionId, '.system_generated', 'logs', 'transcript.jsonl');
     let transcriptMtimeMs = 0;
     let transcriptSizeBytes = 0;
@@ -1342,6 +1372,8 @@ function scanConversationFiles(convDir, brainDir) {
       dbPath,
       dbMtimeMs: dbStat.mtimeMs,
       dbSizeBytes: dbStat.size,
+      walMtimeMs,
+      walSizeBytes,
       transcriptPath: transcriptExists ? transcriptPath : null,
       transcriptMtimeMs,
       transcriptSizeBytes,
@@ -1539,6 +1571,23 @@ function parseAndAnalyzeSingleSession(fileInfo, config, nowMs, priorObservations
     steps: normalizedSteps,
     contextPayload,
   };
+}
+
+function slimStepForCache(step) {
+  if (!step || typeof step !== 'object') return {};
+  const slim = {
+    step_index: toInt(step.step_index ?? step.step_idx ?? step.idx, 0),
+  };
+  if (step.raw_model_id && step.raw_model_id !== step.model_id) slim.raw_model_id = step.raw_model_id;
+  if (step.model_effort) slim.model_effort = step.model_effort;
+  if (step.orchestrator_role) slim.orchestrator_role = step.orchestrator_role;
+  if (isFiniteNum(step.gen_tokens)) slim.gen_tokens = toInt(step.gen_tokens, 0);
+  if (step.is_filtered_sample) slim.is_filtered_sample = true;
+  if (typeof step.cache_cause_label === 'string' && step.cache_cause_label) {
+    slim.cache_cause_label = step.cache_cause_label;
+  }
+  if (step.kv && typeof step.kv === 'object') slim.kv = step.kv;
+  return slim;
 }
 
 function hydrateRecordSteps(ledgerRows, cachedSteps, fallbackAccountId = 'unattributed', validAccountIds = null) {
@@ -1758,10 +1807,12 @@ function attachSummariesAndHierarchy(records, summariesMap, accountLabelById, { 
         rec.lifecycle_state = computeLifecycleState(true, sum);
       }
     }
-    rec.account_segments = buildAccountSegments(rec.steps, accountLabelById);
-    rec.account_ids = computeAccountIds(rec.account_segments);
-    if (rec.steps.some(s => !s.is_fork_deduped)) {
-      rec.account_id = computeDominantAccountId(rec.account_segments);
+    if (!Array.isArray(rec.account_segments)) {
+      rec.account_segments = buildAccountSegments(rec.steps, accountLabelById);
+      rec.account_ids = computeAccountIds(rec.account_segments);
+      if (rec.steps.some(s => !s.is_fork_deduped)) {
+        rec.account_id = computeDominantAccountId(rec.account_segments);
+      }
     }
     rec.agent_name = safeSanitizeText(sum?.agent_name || '', 32);
     const rawParent = sum?.parent_session_id ?? sum?.parent_conversation_id ?? rec.sessionMeta?.saved_parent_session_id ?? '';
@@ -2052,7 +2103,7 @@ function syncAndLoadIndexLocked(
   env,
   files,
   summariesInfo,
-  { forceRefresh = false, invalidatePresentFirst = false } = {},
+  { forceRefresh = false, invalidatePresentFirst = false, syncOnly = false } = {},
 ) {
   const summariesMap = summariesInfo?.summaries instanceof Map ? summariesInfo.summaries : summariesInfo;
   const summariesOk = summariesInfo?.summaries instanceof Map ? Boolean(summariesInfo.summariesOk) : true;
@@ -2060,6 +2111,8 @@ function syncAndLoadIndexLocked(
   const { config, ledger, validAccountIds, nowMs, detectedFp, fpToAccountId } = env;
   const pricingSig = computePricingSig(config);
   let indexStale = false;
+  let reparsedCount = 0;
+  let deletedCount = 0;
 
   if (invalidatePresentFirst) {
     store.invalidatePresentCachedSessions();
@@ -2073,26 +2126,21 @@ function syncAndLoadIndexLocked(
 
   store.beginTransaction();
   try {
-    // 1. Soft-archive missing host sessions (NEVER hard-delete!).
-    store.markMissingSessionsDeleted(activeIds, nowMs);
+    // 1. Soft-archive missing host sessions via metadata-only scan (NEVER reads JSON blobs!).
+    deletedCount = store.markMissingSessionsDeleted(activeIds, nowMs);
 
-    const cachedMap = store.getAllCachedSessions();
-
-    // Gather prior TTL observations from cached sessions for incremental parsing.
-    const priorObservations = [];
-    for (const row of cachedMap.values()) {
-      if (!activeIds.has(row.session_id)) continue;
-      try {
-        const ctx = JSON.parse(row.context_json || '{}');
-        if (Array.isArray(ctx.ttl_observations)) {
-          for (const obs of ctx.ttl_observations) priorObservations.push(obs);
-        }
-      } catch { /* ignore */ }
-    }
+    const cachedMetaMap = store.getAllCachedMeta();
+    // Gather prior TTL observations lazily ONLY if at least one session needs reparsing.
+    let priorObservations = null;
+    const ensurePriorObservations = () => {
+      if (priorObservations !== null) return priorObservations;
+      priorObservations = store.getAllTtlObservations({ activeSessionIdSet: activeIds, includeExcluded: true });
+      return priorObservations;
+    };
 
     for (const fileInfo of files) {
       const sid = fileInfo.sessionId;
-      const cached = cachedMap.get(sid);
+      const cached = cachedMetaMap.get(sid);
       const summary = summariesMap.get(sid) || null;
       const wasDeleted = Boolean(cached && Number(cached.source_present) === 0);
       const wasArchived = Boolean(cached && cached.lifecycle_state === 'archived_by_host');
@@ -2122,12 +2170,16 @@ function syncAndLoadIndexLocked(
           : null;
       }
 
+      const walMtimeMs = fileInfo.walMtimeMs || 0;
+      const walSizeBytes = fileInfo.walSizeBytes || 0;
       const isCacheHit = Boolean(
         !forceRefresh &&
         !invalidatePresentFirst &&
         cached &&
         cached.db_mtime_ms === fileInfo.dbMtimeMs &&
         cached.db_size_bytes === fileInfo.dbSizeBytes &&
+        (cached.wal_mtime_ms ?? 0) === walMtimeMs &&
+        (cached.wal_size_bytes ?? 0) === walSizeBytes &&
         cached.transcript_mtime_ms === fileInfo.transcriptMtimeMs &&
         cached.transcript_size_bytes === fileInfo.transcriptSizeBytes &&
         cached.pricing_sig === pricingSig &&
@@ -2135,7 +2187,12 @@ function syncAndLoadIndexLocked(
       );
 
       const wasModified = Boolean(
-        cached && (cached.db_mtime_ms !== fileInfo.dbMtimeMs || cached.db_size_bytes !== fileInfo.dbSizeBytes)
+        cached && (
+          cached.db_mtime_ms !== fileInfo.dbMtimeMs ||
+          cached.db_size_bytes !== fileInfo.dbSizeBytes ||
+          (cached.wal_mtime_ms ?? 0) !== walMtimeMs ||
+          (cached.wal_size_bytes ?? 0) !== walSizeBytes
+        )
       );
 
       // Keep session_attribution aligned for backward compatibility.
@@ -2171,7 +2228,8 @@ function syncAndLoadIndexLocked(
           });
         }
       } else {
-        const parsed = parseAndAnalyzeSingleSession(fileInfo, config, nowMs, priorObservations);
+        const obsPool = ensurePriorObservations();
+        const parsed = parseAndAnalyzeSingleSession(fileInfo, config, nowMs, obsPool);
         if (parsed.skipped_locked) {
           indexStale = true;
           if (cached) {
@@ -2184,19 +2242,23 @@ function syncAndLoadIndexLocked(
             });
           }
         } else {
+          reparsedCount += 1;
           if (Array.isArray(parsed.contextPayload.ttl_observations)) {
-            for (const obs of parsed.contextPayload.ttl_observations) priorObservations.push(obs);
+            for (const obs of parsed.contextPayload.ttl_observations) obsPool.push(obs);
           }
 
           // Persist sanitized display metadata inside session_json so soft-archived rows survive summary removal.
           let prevSavedParent = null;
-          if (cached?.session_json) {
-            try {
-              const prevMeta = JSON.parse(cached.session_json);
-              if (typeof prevMeta?.saved_parent_session_id === 'string' && prevMeta.saved_parent_session_id.trim()) {
-                prevSavedParent = prevMeta.saved_parent_session_id.trim();
-              }
-            } catch { /* ignore */ }
+          if (cached) {
+            const fullPrev = store.getCachedSession(sid);
+            if (fullPrev?.session_json) {
+              try {
+                const prevMeta = JSON.parse(fullPrev.session_json);
+                if (typeof prevMeta?.saved_parent_session_id === 'string' && prevMeta.saved_parent_session_id.trim()) {
+                  prevSavedParent = prevMeta.saved_parent_session_id.trim();
+                }
+              } catch { /* ignore */ }
+            }
           }
           parsed.sessionMeta.saved_title = safeSanitizeText(
             summary?.title || parsed.contextPayload?.turns?.[0]?.prompt_title || sid.slice(0, 12),
@@ -2217,12 +2279,14 @@ function syncAndLoadIndexLocked(
             session_id: sid,
             db_mtime_ms: fileInfo.dbMtimeMs,
             db_size_bytes: fileInfo.dbSizeBytes,
+            wal_mtime_ms: walMtimeMs,
+            wal_size_bytes: walSizeBytes,
             transcript_mtime_ms: fileInfo.transcriptMtimeMs,
             transcript_size_bytes: fileInfo.transcriptSizeBytes,
             pricing_sig: pricingSig,
             parser_version: PARSER_VERSION,
             session_json: JSON.stringify(parsed.sessionMeta),
-            steps_json: JSON.stringify(parsed.steps),
+            steps_json: JSON.stringify(parsed.steps.map(slimStepForCache)),
             context_json: JSON.stringify(parsed.contextPayload),
             updated_at_ms: nowMs,
             source_present: 1,
@@ -2453,10 +2517,27 @@ function syncAndLoadIndexLocked(
     throw txErr;
   }
 
-  const loaded = hydrateAllFromStore(store, env, summariesInfo);
   const preservedArchived = store.countArchivedSessions();
+  if (syncOnly) {
+    return {
+      records: null,
+      indexStale,
+      preservedArchived,
+      reparsedCount,
+      deletedCount,
+      mutatedCount: switchRefreshSessions.size,
+    };
+  }
+  const loaded = hydrateAllFromStore(store, env, summariesInfo);
   writeAccountStatsSafe(env.stateDir, loaded, env.config, env.validAccountIds, env.nowMs);
-  return { records: loaded, indexStale, preservedArchived };
+  return {
+    records: loaded,
+    indexStale,
+    preservedArchived,
+    reparsedCount,
+    deletedCount,
+    mutatedCount: switchRefreshSessions.size,
+  };
 }
 
 async function syncAndLoadIndex(env, { forceRefresh = false, invalidatePresentFirst = false, lockTimeoutMs = 5000 } = {}) {
@@ -3945,8 +4026,16 @@ export async function getUsageDashboard(opts = {}) {
   // Pure display rollup (self + recursive non-excluded descendants matching step filters).
   // NEVER summed into global KPIs, models, series, radar, heatmap, ledger, or family share!
   const recordById = new Map(records.map(r => [r.session_id, r]));
-  const selfRawCostBySession = new Map();
+  const rollupStepsCache = new Map();
   const matchingStepsForRollup = (rec) => {
+    if (rollupStepsCache.has(rec.session_id)) {
+      return rollupStepsCache.get(rec.session_id);
+    }
+    const precomputed = filteredStepsBySession.get(rec.session_id);
+    if (precomputed) {
+      rollupStepsCache.set(rec.session_id, precomputed);
+      return precomputed;
+    }
     const nonFork = rec.steps.filter(s => !s.is_fork_deduped);
     const accMatched = filterAccountId
       ? nonFork.filter(s => (s.account_id || 'unattributed') === filterAccountId)
@@ -3954,13 +4043,14 @@ export async function getUsageDashboard(opts = {}) {
     const modelMatched = filterModelLower
       ? accMatched.filter(s => modelMatchesFilter(s.model_id, s.model_display, filterModelLower))
       : accMatched;
-    return modelMatched.filter(s => s.ts_ms >= rangeInfo.fromMs && s.ts_ms <= rangeInfo.toMs);
+    const out = modelMatched.filter(s => s.ts_ms >= rangeInfo.fromMs && s.ts_ms <= rangeInfo.toMs);
+    rollupStepsCache.set(rec.session_id, out);
+    return out;
   };
   for (const row of sessionSummaries) {
     const selfRec = recordById.get(row.session_id);
     const selfSteps = selfRec ? matchingStepsForRollup(selfRec) : [];
     const selfRawCost = selfSteps.reduce((acc, s) => acc + (isFiniteNum(s.cost_usd_est) ? Math.max(0, s.cost_usd_est) : 0), 0);
-    selfRawCostBySession.set(row.session_id, selfRawCost);
     let rollTokens = row.total_tokens;
     let rollCost = selfRawCost;
     const descIds = getRecursiveDescendantIds(row.session_id, recordById);
@@ -4050,7 +4140,43 @@ export async function getUsageDashboard(opts = {}) {
 
 /**
  * 2. Full single-session detail (`契约.md` §4.2 & §8.3).
+ * Uses metadata-only sync + single-subtree hydration so 300+ unrelated sessions are never parsed.
  */
+function hydrateSubsetFromStore(store, sessionIds, env, summariesInfo) {
+  const summariesMap = summariesInfo?.summaries instanceof Map ? summariesInfo.summaries : summariesInfo;
+  const summariesStatus = summariesInfo?.summaries instanceof Map
+    ? { summariesOk: Boolean(summariesInfo.summariesOk), ftsOk: Boolean(summariesInfo.ftsOk) }
+    : { summariesOk: true, ftsOk: true };
+  const uniqueIds = [...new Set(sessionIds.filter(Boolean))];
+  const records = [];
+  for (const sid of uniqueIds) {
+    const row = store.getCachedSession(sid);
+    if (!row) continue;
+    const ledgerRows = store.getSessionLedgerSteps(sid);
+    const attrRow = store.getAttribution(sid);
+    const attrMap = attrRow ? new Map([[sid, attrRow]]) : new Map();
+    const fallbackAcc = store.resolveAttributionReadOnly(
+      sid,
+      attrMap,
+      env.ledger.session_accounts,
+      env.validAccountIds,
+    );
+    const ann = store.getAnnotation(sid);
+    records.push(
+      hydrateCachedRow(
+        row,
+        ledgerRows,
+        fallbackAcc,
+        ann,
+        env.accountLabelById,
+        env.validAccountIds,
+      ),
+    );
+  }
+  attachSummariesAndHierarchy(records, summariesMap, env.accountLabelById, summariesStatus);
+  return records;
+}
+
 export async function getUsageSession(opts = {}) {
   const env = resolveOptions(opts);
   const sessionId = typeof (opts.sessionId ?? opts.session_id) === 'string'
@@ -4061,97 +4187,120 @@ export async function getUsageSession(opts = {}) {
   }
 
   const forceRefresh = Boolean(opts.forceRefresh ?? opts.force_refresh);
-  const { records } = await syncAndLoadIndex(env, {
-    forceRefresh,
-    lockTimeoutMs: opts.lockTimeoutMs,
-  });
+  const files = scanConversationFiles(env.convDir, env.brainDir);
+  const summariesInfo = safeLoadSummariesWithStatus(env.summariesDbPath);
 
-  const recordById = new Map(records.map(r => [r.session_id, r]));
-  const target = recordById.get(sessionId);
-  if (!target) {
-    throw makeUsageError('USAGE_SESSION_NOT_FOUND', '未找到指定会话。');
-  }
+  const inspectStore = (store, reparsedCount = 0) => {
+    const parentMeta = store.getCachedSessionParentMeta();
+    const { byId, childrenByParent } = buildParentChildIndexFromMeta(parentMeta, summariesInfo.summaries);
+    if (!byId.has(sessionId)) {
+      throw makeUsageError('USAGE_SESSION_NOT_FOUND', '未找到指定会话。');
+    }
+    const descIds = getDescendantIdsFromMeta(sessionId, childrenByParent);
+    const subsetRecords = hydrateSubsetFromStore(store, [sessionId, ...descIds], env, summariesInfo);
+    const recordById = new Map(subsetRecords.map(r => [r.session_id, r]));
+    const target = recordById.get(sessionId);
+    if (!target) {
+      throw makeUsageError('USAGE_SESSION_NOT_FOUND', '未找到指定会话。');
+    }
 
-  const summary = summarizeSessionRow(target, target.steps, env.accountLabelById);
+    const summary = summarizeSessionRow(target, target.steps, env.accountLabelById);
 
-  // Pure display rollup (self + all non-fork steps of recursive non-excluded descendants).
-  {
-    const descIds = getRecursiveDescendantIds(target.session_id, recordById);
-    let rollTokens = summary.total_tokens;
-    let rollCost = target.steps
-      .filter(s => !s.is_fork_deduped)
-      .reduce((acc, s) => acc + (isFiniteNum(s.cost_usd_est) ? Math.max(0, s.cost_usd_est) : 0), 0);
-    for (const cid of descIds) {
-      const desc = recordById.get(cid);
-      if (!desc || desc.annotation?.exclude_from_totals) continue;
-      for (const s of desc.steps) {
-        if (s.is_fork_deduped) continue;
-        rollTokens += toInt(s.total_tokens, 0);
-        rollCost += isFiniteNum(s.cost_usd_est) ? Math.max(0, s.cost_usd_est) : 0;
+    // Pure display rollup (self + all non-fork steps of recursive non-excluded descendants).
+    {
+      let rollTokens = summary.total_tokens;
+      let rollCost = target.steps
+        .filter(s => !s.is_fork_deduped)
+        .reduce((acc, s) => acc + (isFiniteNum(s.cost_usd_est) ? Math.max(0, s.cost_usd_est) : 0), 0);
+      for (const cid of descIds) {
+        const desc = recordById.get(cid);
+        if (!desc || desc.annotation?.exclude_from_totals) continue;
+        for (const s of desc.steps) {
+          if (s.is_fork_deduped) continue;
+          rollTokens += toInt(s.total_tokens, 0);
+          rollCost += isFiniteNum(s.cost_usd_est) ? Math.max(0, s.cost_usd_est) : 0;
+        }
+      }
+      summary.rollup_total_tokens = rollTokens;
+      summary.rollup_cost_usd_est = roundNum(rollCost, 6);
+    }
+
+    let contextBreakdown = normalizeActiveContext(target.contextPayload?.context_breakdown, {
+      session_id: target.session_id,
+      model_id: target.sessionMeta?.model_id,
+      model_display: target.sessionMeta?.model_display,
+      current_tokens: target.sessionMeta?.current_context,
+      ...safeInferLimits(target.sessionMeta?.model_id),
+    });
+    const ttlRes = applyCachedTtlToContext(
+      contextBreakdown,
+      target.sessionMeta?.last_step_ts_ms || target.sessionMeta?.last_modified_ms,
+      store,
+      env.stateDir,
+      env.nowMs,
+      env.config.ttl_override_sec,
+      { invalidate: reparsedCount > 0 || forceRefresh, indexSig: getIndexFileSig(env.stateDir) },
+    );
+    contextBreakdown = ttlRes.context;
+
+    // Separate subagent list — NEVER double-counted into parent tokens.
+    const subagents = target.child_session_ids
+      .map(cid => recordById.get(cid))
+      .filter(Boolean)
+      .map(child => {
+        const childSummary = summarizeSessionRow(child, child.steps, env.accountLabelById);
+        return {
+          session_id: child.session_id,
+          role: safeSanitizeText(child.role || child.agent_name || 'subagent', 32) || 'subagent',
+          model_display: childSummary.model_display,
+          total_tokens: childSummary.total_tokens,
+          turns_count: childSummary.turns_count,
+        };
+      });
+
+    const turns = normalizeTurns(target.contextPayload?.turns, target.steps);
+    const compactions = normalizeCompactions(target.contextPayload?.compactions);
+    const stepSeries = buildStepSeries(turns, target.steps);
+    const lifecycleEvents = parseLifecycleEvents(store.getSessionEvents(sessionId), env.accountLabelById);
+
+    return {
+      ...summary,
+      context_breakdown: contextBreakdown,
+      compactions,
+      subagents,
+      turns,
+      lifecycle_events: lifecycleEvents,
+      step_series: stepSeries,
+    };
+  };
+
+  try {
+    return await withIndexLock(env.stateDir, async () => {
+      const store = openUsageIndex(env.stateDir, { readOnly: false });
+      try {
+        const syncRes = syncAndLoadIndexLocked(store, env, files, summariesInfo, {
+          forceRefresh,
+          syncOnly: true,
+        });
+        return inspectStore(store, syncRes.reparsedCount);
+      } finally {
+        store.close();
+      }
+    }, { timeoutMs: opts.lockTimeoutMs });
+  } catch (err) {
+    if (err && err.code === 'INDEX_LOCK_BUSY' && !forceRefresh) {
+      const roStore = openUsageIndex(env.stateDir, { readOnly: true });
+      if (!roStore) {
+        throw makeUsageError('USAGE_SESSION_NOT_FOUND', '未找到指定会话。');
+      }
+      try {
+        return inspectStore(roStore, 0);
+      } finally {
+        roStore.close();
       }
     }
-    summary.rollup_total_tokens = rollTokens;
-    summary.rollup_cost_usd_est = roundNum(rollCost, 6);
+    throw err;
   }
-
-  let contextBreakdown = normalizeActiveContext(target.contextPayload?.context_breakdown, {
-    session_id: target.session_id,
-    model_id: target.sessionMeta?.model_id,
-    model_display: target.sessionMeta?.model_display,
-    current_tokens: target.sessionMeta?.current_context,
-    ...safeInferLimits(target.sessionMeta?.model_id),
-  });
-  contextBreakdown = refreshActiveContextTtl(
-    contextBreakdown,
-    target.sessionMeta?.last_step_ts_ms || target.sessionMeta?.last_modified_ms,
-    records.filter(r => !r.annotation?.exclude_from_totals),
-    env.nowMs,
-    env.config.ttl_override_sec,
-  );
-
-  // Separate subagent list — NEVER double-counted into parent tokens.
-  const subagents = target.child_session_ids
-    .map(cid => recordById.get(cid))
-    .filter(Boolean)
-    .map(child => {
-      const childSummary = summarizeSessionRow(child, child.steps, env.accountLabelById);
-      return {
-        session_id: child.session_id,
-        role: safeSanitizeText(child.role || child.agent_name || 'subagent', 32) || 'subagent',
-        model_display: childSummary.model_display,
-        total_tokens: childSummary.total_tokens,
-        turns_count: childSummary.turns_count,
-      };
-    });
-
-  const turns = normalizeTurns(target.contextPayload?.turns, target.steps);
-  const compactions = normalizeCompactions(target.contextPayload?.compactions);
-  const stepSeries = buildStepSeries(turns, target.steps);
-
-  let lifecycleEvents = [];
-  let roStore = null;
-  try {
-    roStore = openUsageIndex(env.stateDir, { readOnly: true });
-    if (roStore) {
-      lifecycleEvents = parseLifecycleEvents(roStore.getSessionEvents(sessionId), env.accountLabelById);
-    }
-  } catch {
-    lifecycleEvents = [];
-  } finally {
-    if (roStore) {
-      roStore.close();
-    }
-  }
-
-  return {
-    ...summary,
-    context_breakdown: contextBreakdown,
-    compactions,
-    subagents,
-    turns,
-    lifecycle_events: lifecycleEvents,
-    step_series: stepSeries,
-  };
 }
 
 function summarizeRecentTurn(turn) {
@@ -4284,7 +4433,22 @@ function trimOverlaySnapshotToBudget(snapshot, maxBytes = OVERLAY_MAX_BYTES - 12
 
 /**
  * 3. Lightweight UsageOverlaySnapshot (< 8 KB), atomically written to `<stateDir>/overlay-snapshot.json` (`契约.md` §4.3).
+ * B10 fast path: dirty-check short-circuit (zero lock / zero disk writes on idle ticks),
+ * persistent DatabaseSync reuse when `keepStoreOpen: true`, single-session hydration,
+ * cached TTL profile, and SQL-aggregated ledger/recent-speed queries.
  */
+export function closeUsageStore(stateDir = null) {
+  closePersistentUsageStore(stateDir);
+}
+
+export { resetOverlayFastCache };
+
+const LEDGER_FAST_HELPERS = {
+  normalizeQuotaSnapshot,
+  pickLatestQuota,
+  computeFamilyShareForWindow,
+};
+
 export async function refreshOverlaySnapshot(opts = {}) {
   const env = resolveOptions(opts);
   const preferredSessionId = typeof (opts.sessionId ?? opts.session_id) === 'string'
@@ -4292,147 +4456,220 @@ export async function refreshOverlaySnapshot(opts = {}) {
     : '';
   const strictSessionMatch = Boolean(opts.strictSessionMatch ?? opts.strict_session_match);
   const writeFile = opts.writeFile !== false;
-  const { records } = await syncAndLoadIndex(env, {
-    forceRefresh: Boolean(opts.forceRefresh),
-    lockTimeoutMs: opts.lockTimeoutMs,
-  });
+  const forceRefresh = Boolean(opts.forceRefresh);
+  const keepStoreOpen = Boolean(opts.keepStoreOpen);
 
-  const includedRecords = records.filter(r => !r.annotation?.exclude_from_totals);
-  let activeRec = null;
-  if (preferredSessionId) {
-    const exact = records.find(r => r.session_id === preferredSessionId) || null;
-    activeRec = exact || (strictSessionMatch ? null : pickActiveSessionRecord(includedRecords, ''));
-  } else {
-    activeRec = pickActiveSessionRecord(includedRecords, '');
+  const files = scanConversationFiles(env.convDir, env.brainDir);
+  const signature = computeOverlayDirtySignature(env, files, preferredSessionId, strictSessionMatch);
+
+  if (!forceRefresh) {
+    const idleHit = tryGetIdleOverlaySnapshot(env.stateDir, signature, preferredSessionId, env.nowMs, writeFile);
+    if (idleHit) {
+      return idleHit;
+    }
   }
-  const activeSteps = activeRec ? activeRec.steps.filter(s => !s.is_fork_deduped) : [];
-  const allValidSteps = includedRecords.flatMap(r => r.steps.filter(s => !s.is_fork_deduped));
 
-  const { cacheDiagnostics } = aggregateCacheDiagnostics(activeRec ? [activeRec] : [], includedRecords, env.nowMs);
-  let activeContext = makeEmptyActiveContext();
-  if (activeRec) {
-    activeContext = normalizeActiveContext(activeRec.contextPayload?.context_breakdown, {
-      session_id: activeRec.session_id,
-      model_id: activeRec.sessionMeta?.model_id,
-      model_display: activeRec.sessionMeta?.model_display,
-      current_tokens: activeRec.sessionMeta?.current_context,
-      ...safeInferLimits(activeRec.sessionMeta?.model_id),
-    });
-    activeContext = refreshActiveContextTtl(
-      activeContext,
-      activeRec.sessionMeta?.last_step_ts_ms || activeRec.sessionMeta?.last_modified_ms,
-      includedRecords,
-      env.nowMs,
-      env.config.ttl_override_sec,
+  const summariesInfo = safeLoadSummariesWithStatus(env.summariesDbPath);
+
+  const buildFromStore = (store, { reparsedCount = 0, deletedCount = 0, mutatedCount = 0 } = {}) => {
+    const parentMeta = store.getCachedSessionParentMeta();
+    const activeSid = pickActiveSessionIdFromMeta(
+      parentMeta,
+      summariesInfo.summaries,
+      preferredSessionId,
+      strictSessionMatch,
     );
-    activeContext.top_hogs = activeContext.top_hogs.slice(0, 5);
-  }
+    const activeRec = activeSid
+      ? (hydrateSubsetFromStore(store, [activeSid], env, summariesInfo)[0] || null)
+      : null;
+    const activeSteps = activeRec ? activeRec.steps.filter(s => !s.is_fork_deduped) : [];
 
-  const strictUnindexedSession = Boolean(strictSessionMatch && preferredSessionId && !activeRec);
-  const speedSteps = activeSteps.length > 0 ? activeSteps : (strictUnindexedSession ? [] : allValidSteps);
-  const ttfts = speedSteps.map(s => s.ttft_ms).filter(isFiniteNum);
-  const latestTtftStep = speedSteps.slice().reverse().find(s => isFiniteNum(s.ttft_ms));
-  const recent = safeRecentSpeed(allValidSteps.length > 0 ? allValidSteps : speedSteps, env.nowMs);
-  const sessionSummary = activeRec ? summarizeSessionRow(activeRec, activeSteps, env.accountLabelById) : null;
-
-  const enrichedLedger = buildEnrichedLedger(includedRecords, env);
-  const activeAccountId = enrichedLedger.active_account_id || enrichedLedger.detected_account_id || activeRec?.account_id || '';
-  const activeAccObj = enrichedLedger.accounts.find(a => a.id === activeAccountId) || null;
-  const orderedAccounts = activeAccObj
-    ? [activeAccObj, ...enrichedLedger.accounts.filter(a => a.id !== activeAccObj.id)]
-    : enrichedLedger.accounts;
-  const familySummary = [];
-  for (const a of orderedAccounts) {
-    if (a.family_share_5h) {
-      familySummary.push({
-        account_id: a.id,
-        account_label: a.label,
-        bucket: a.family_share_5h_bucket || null,
-        ...a.family_share_5h,
+    // Compute cache diagnostics strictly for the active session without pooling all sessions twice.
+    const { cacheDiagnostics } = aggregateCacheDiagnostics(activeRec ? [activeRec] : [], [], env.nowMs);
+    let activeContext = makeEmptyActiveContext();
+    let lastStepTsMs = 0;
+    let effectiveTtlMs = 0;
+    if (activeRec) {
+      activeContext = normalizeActiveContext(activeRec.contextPayload?.context_breakdown, {
+        session_id: activeRec.session_id,
+        model_id: activeRec.sessionMeta?.model_id,
+        model_display: activeRec.sessionMeta?.model_display,
+        current_tokens: activeRec.sessionMeta?.current_context,
+        ...safeInferLimits(activeRec.sessionMeta?.model_id),
       });
+      lastStepTsMs = activeRec.sessionMeta?.last_step_ts_ms || activeRec.sessionMeta?.last_modified_ms || 0;
+      const ttlRes = applyCachedTtlToContext(
+        activeContext,
+        lastStepTsMs,
+        store,
+        env.stateDir,
+        env.nowMs,
+        env.config.ttl_override_sec,
+        {
+          invalidate: forceRefresh || reparsedCount > 0 || deletedCount > 0,
+          indexSig: signature.indexSig,
+        },
+      );
+      activeContext = ttlRes.context;
+      effectiveTtlMs = ttlRes.effectiveTtlMs;
+      activeContext.top_hogs = activeContext.top_hogs.slice(0, 5);
     }
-    if (a.family_share_weekly) {
-      familySummary.push({
-        account_id: a.id,
-        account_label: a.label,
-        bucket: a.family_share_weekly_bucket || null,
-        ...a.family_share_weekly,
-      });
+
+    const strictUnindexedSession = Boolean(strictSessionMatch && preferredSessionId && !activeRec);
+    const recentRows = loadRecentSpeedRowsForWindow(store, env.nowMs, 15);
+    const speedSteps = activeSteps.length > 0 ? activeSteps : (strictUnindexedSession ? [] : recentRows);
+    const ttfts = speedSteps.map(s => s.ttft_ms).filter(isFiniteNum);
+    const latestTtftStep = speedSteps.slice().reverse().find(s => isFiniteNum(s.ttft_ms));
+    const recent = safeRecentSpeed(recentRows.length > 0 ? recentRows : speedSteps, env.nowMs);
+    const sessionSummary = activeRec ? summarizeSessionRow(activeRec, activeSteps, env.accountLabelById) : null;
+
+    const { agg, enrichedLedger } = buildEnrichedLedgerFromStore(store, env, LEDGER_FAST_HELPERS);
+    const statsPath = path.join(env.stateDir, ACCOUNT_STATS_FILENAME);
+    const prevStatsSig = getPrevStatsSig(env.stateDir, preferredSessionId);
+    if (
+      reparsedCount > 0 ||
+      deletedCount > 0 ||
+      mutatedCount > 0 ||
+      forceRefresh ||
+      prevStatsSig !== signature.statsSig ||
+      !fs.existsSync(statsPath)
+    ) {
+      writeAccountStatsFromAggSafe(env.stateDir, agg, env.nowMs);
     }
-  }
-  const activeFamily =
-    activeAccObj?.family_share_5h ||
-    activeAccObj?.family_share_weekly ||
-    activeAccObj?.family_share ||
-    familySummary[0] ||
-    null;
-  const overlayAccounts = orderedAccounts
-    .slice(0, 12)
-    .map(a => compactAccountForOverlay(a, activeAccObj ? a.id === activeAccObj.id : false));
 
-  const recentTurns = activeRec
-    ? normalizeTurns(activeRec.contextPayload?.turns, activeRec.steps).slice(-8).map(summarizeRecentTurn)
-    : [];
+    const activeAccountId = enrichedLedger.active_account_id || enrichedLedger.detected_account_id || activeRec?.account_id || '';
+    const activeAccObj = enrichedLedger.accounts.find(a => a.id === activeAccountId) || null;
+    const orderedAccounts = activeAccObj
+      ? [activeAccObj, ...enrichedLedger.accounts.filter(a => a.id !== activeAccObj.id)]
+      : enrichedLedger.accounts;
+    const familySummary = [];
+    for (const a of orderedAccounts) {
+      if (a.family_share_5h) {
+        familySummary.push({
+          account_id: a.id,
+          account_label: a.label,
+          bucket: a.family_share_5h_bucket || null,
+          ...a.family_share_5h,
+        });
+      }
+      if (a.family_share_weekly) {
+        familySummary.push({
+          account_id: a.id,
+          account_label: a.label,
+          bucket: a.family_share_weekly_bucket || null,
+          ...a.family_share_weekly,
+        });
+      }
+    }
+    const activeFamily =
+      activeAccObj?.family_share_5h ||
+      activeAccObj?.family_share_weekly ||
+      activeAccObj?.family_share ||
+      familySummary[0] ||
+      null;
+    const overlayAccounts = orderedAccounts
+      .slice(0, 12)
+      .map(a => compactAccountForOverlay(a, activeAccObj ? a.id === activeAccObj.id : false));
 
-  const tpsE2e = safeWeightedTps(speedSteps, 'e2e');
-  const tpsDecode = safeWeightedTps(speedSteps, 'decode');
+    const recentTurns = activeRec
+      ? normalizeTurns(activeRec.contextPayload?.turns, activeRec.steps).slice(-8).map(summarizeRecentTurn)
+      : [];
 
-  const snapshot = {
-    schema_version: 1,
-    updated_at_ms: env.nowMs,
-    enabled: Boolean(env.config.enabled && env.config.overlay_enabled),
-    overlay_slots: env.config.overlay_slots,
-    speed_mode: env.config.overlay_speed_mode,
-    compact_warn_pct: env.config.compact_warn_pct,
-    ttl_warn_sec: env.config.ttl_warn_sec,
-    ttl_override_sec: env.config.ttl_override_sec,
-    capsule: {
-      ctx_pct: activeRec ? activeContext.fill_pct : null,
-      ctx_tokens: activeRec ? activeContext.current_tokens : 0,
-      ctx_limit: activeContext.effective_limit,
-      cache_hit_rate: sessionSummary ? sessionSummary.cache_hit_rate : 0.0,
-      ttl_remaining_sec: activeContext.ttl_remaining_sec,
-      tps_e2e: tpsE2e,
-      tps_decode: tpsDecode,
-      ttft_ms: latestTtftStep ? roundNum(latestTtftStep.ttft_ms, 1) : null,
-      account_id: activeAccountId || 'unattributed',
-      account_label: activeAccObj ? activeAccObj.label : (activeAccountId && activeAccountId !== 'unattributed' ? activeAccountId : '未归属'),
-      family_my_pct: activeFamily ? activeFamily.my_est_pct : null,
-      family_budget_pct: activeFamily ? activeFamily.budget_pct : null,
-      family_level: activeFamily ? activeFamily.level : null,
-    },
-    popover: {
-      context: activeContext,
-      speed: {
-        ttft_p50_ms: safePercentile(ttfts, 50),
-        ttft_p95_ms: safePercentile(ttfts, 95),
+    const tpsE2e = safeWeightedTps(speedSteps, 'e2e');
+    const tpsDecode = safeWeightedTps(speedSteps, 'decode');
+
+    const snapshot = {
+      schema_version: 1,
+      updated_at_ms: env.nowMs,
+      enabled: Boolean(env.config.enabled && env.config.overlay_enabled),
+      overlay_slots: env.config.overlay_slots,
+      speed_mode: env.config.overlay_speed_mode,
+      compact_warn_pct: env.config.compact_warn_pct,
+      ttl_warn_sec: env.config.ttl_warn_sec,
+      ttl_override_sec: env.config.ttl_override_sec,
+      capsule: {
+        ctx_pct: activeRec ? activeContext.fill_pct : null,
+        ctx_tokens: activeRec ? activeContext.current_tokens : 0,
+        ctx_limit: activeContext.effective_limit,
+        cache_hit_rate: sessionSummary ? sessionSummary.cache_hit_rate : 0.0,
+        ttl_remaining_sec: activeContext.ttl_remaining_sec,
         tps_e2e: tpsE2e,
         tps_decode: tpsDecode,
-        recent_15m_tps_e2e: recent.recent_15m_tps_e2e,
-        recent_15m_tps_decode: recent.recent_15m_tps_decode,
-        cache_diagnostics: cacheDiagnostics,
+        ttft_ms: latestTtftStep ? roundNum(latestTtftStep.ttft_ms, 1) : null,
+        account_id: activeAccountId || 'unattributed',
+        account_label: activeAccObj ? activeAccObj.label : (activeAccountId && activeAccountId !== 'unattributed' ? activeAccountId : '未归属'),
+        family_my_pct: activeFamily ? activeFamily.my_est_pct : null,
+        family_budget_pct: activeFamily ? activeFamily.budget_pct : null,
+        family_level: activeFamily ? activeFamily.level : null,
       },
-      session: {
-        session_id: activeRec ? activeRec.session_id : (strictUnindexedSession ? preferredSessionId : ''),
-        title: activeRec ? activeRec.title : '',
-        turns_count: sessionSummary ? sessionSummary.turns_count : 0,
-        recent_turns: recentTurns,
+      popover: {
+        context: activeContext,
+        speed: {
+          ttft_p50_ms: safePercentile(ttfts, 50),
+          ttft_p95_ms: safePercentile(ttfts, 95),
+          tps_e2e: tpsE2e,
+          tps_decode: tpsDecode,
+          recent_15m_tps_e2e: recent.recent_15m_tps_e2e,
+          recent_15m_tps_decode: recent.recent_15m_tps_decode,
+          cache_diagnostics: cacheDiagnostics,
+        },
+        session: {
+          session_id: activeRec ? activeRec.session_id : (strictUnindexedSession ? preferredSessionId : ''),
+          title: activeRec ? activeRec.title : '',
+          turns_count: sessionSummary ? sessionSummary.turns_count : 0,
+          recent_turns: recentTurns,
+        },
+        ledger: {
+          active_account_id: enrichedLedger.active_account_id,
+          detected_account_id: enrichedLedger.detected_account_id || null,
+          accounts: overlayAccounts,
+          family_summary: familySummary.slice(0, 4),
+        },
       },
-      ledger: {
-        active_account_id: enrichedLedger.active_account_id,
-        detected_account_id: enrichedLedger.detected_account_id || null,
-        accounts: overlayAccounts,
-        family_summary: familySummary.slice(0, 4),
-      },
-    },
+    };
+
+    trimOverlaySnapshotToBudget(snapshot, OVERLAY_MAX_BYTES - 128);
+    if (writeFile) {
+      const outPath = path.join(env.stateDir, OVERLAY_SNAPSHOT_FILENAME);
+      atomicWriteJson(outPath, snapshot);
+    }
+    const afterSig = computeOverlayDirtySignature(env, files, preferredSessionId, strictSessionMatch);
+    storeCachedOverlaySnapshot(
+      env.stateDir,
+      preferredSessionId,
+      afterSig,
+      { snapshot, lastStepTsMs, effectiveTtlMs },
+      writeFile,
+    );
+    return snapshot;
   };
 
-  trimOverlaySnapshotToBudget(snapshot, OVERLAY_MAX_BYTES - 128);
-  if (writeFile) {
-    const outPath = path.join(env.stateDir, OVERLAY_SNAPSHOT_FILENAME);
-    atomicWriteJson(outPath, snapshot);
+  try {
+    return await withIndexLock(env.stateDir, async () => {
+      const handle = acquireUsageStore(env.stateDir, { readOnly: false, keepOpen: keepStoreOpen });
+      try {
+        const syncRes = syncAndLoadIndexLocked(handle.store, env, files, summariesInfo, {
+          forceRefresh,
+          syncOnly: true,
+        });
+        return buildFromStore(handle.store, syncRes);
+      } finally {
+        releaseUsageStore(handle, { keepOpen: keepStoreOpen });
+      }
+    }, { timeoutMs: opts.lockTimeoutMs });
+  } catch (err) {
+    if (err && err.code === 'INDEX_LOCK_BUSY' && !forceRefresh) {
+      const roStore = openUsageIndex(env.stateDir, { readOnly: true });
+      if (roStore) {
+        try {
+          return buildFromStore(roStore, {});
+        } finally {
+          roStore.close();
+        }
+      }
+    }
+    throw err;
   }
-  return snapshot;
 }
 
 /**
@@ -4447,7 +4684,8 @@ export async function rebuildUsageIndex(opts = {}) {
     invalidatePresentFirst: true,
     lockTimeoutMs: opts.lockTimeoutMs,
   });
-  await refreshOverlaySnapshot({ ...opts, nowMs: env.nowMs });
+  resetOverlayFastCache(env.stateDir);
+  await refreshOverlaySnapshot({ ...opts, forceRefresh: true, nowMs: env.nowMs });
   return {
     indexed_sessions: records.length,
     preserved_archived: preservedArchived,
@@ -4538,6 +4776,7 @@ export async function assignUsageSteps(opts = {}) {
       }
       const records = hydrateAllFromStore(store, env, summariesInfo);
       writeAccountStatsSafe(env.stateDir, records, env.config, env.validAccountIds, env.nowMs);
+      resetOverlayFastCache(env.stateDir);
       return {
         updated_steps: updatedSteps,
         updated_session_ids: updatedSessionIds,
@@ -4646,6 +4885,7 @@ export async function restoreUsageSessionAttribution(opts = {}) {
       };
       const records = hydrateAllFromStore(store, cleanEnv, summariesInfo);
       writeAccountStatsSafe(env.stateDir, records, env.config, env.validAccountIds, env.nowMs);
+      resetOverlayFastCache(env.stateDir);
       return {
         updated_steps: updatedSteps,
         updated_session_ids: targetSessionIds,
@@ -4711,6 +4951,7 @@ export async function resetUsageLedger(opts = {}) {
 
       const { records } = syncAndLoadIndexLocked(store, cleanEnv, files, summariesInfo);
       writeAccountStatsSafe(cleanEnv.stateDir, records, cleanEnv.config, cleanEnv.validAccountIds, resetAtMs);
+      resetOverlayFastCache(cleanEnv.stateDir);
       return {
         reset_at_ms: resetAtMs,
         cleared_sessions: clearedSessions,
@@ -4809,6 +5050,7 @@ export async function batchAssignUsageAccount(opts = {}) {
 
       const records = hydrateAllFromStore(store, env, summariesInfo);
       writeAccountStatsSafe(env.stateDir, records, env.config, env.validAccountIds, env.nowMs);
+      resetOverlayFastCache(env.stateDir);
       return {
         updated_sessions: updRes.updated_sessions,
         updated_steps: updRes.updated_steps,
@@ -4865,6 +5107,7 @@ export async function claimUsageFingerprint(opts = {}) {
 
       const records = hydrateAllFromStore(store, env, summariesInfo);
       writeAccountStatsSafe(env.stateDir, records, env.config, env.validAccountIds, env.nowMs);
+      resetOverlayFastCache(env.stateDir);
       return {
         updated_sessions: claimRes.updated_sessions,
         updated_steps: claimRes.updated_steps,
@@ -4933,6 +5176,7 @@ export async function saveUsageAnnotation(opts = {}) {
       }
       const records = hydrateAllFromStore(store, env, summariesInfo);
       writeAccountStatsSafe(env.stateDir, records, env.config, env.validAccountIds, env.nowMs);
+      resetOverlayFastCache(env.stateDir);
       return { session_id: sessionId, annotation };
     } finally {
       store.close();

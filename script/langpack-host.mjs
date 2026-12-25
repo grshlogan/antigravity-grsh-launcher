@@ -265,7 +265,8 @@ async function computeOverlaySnapshotForSession(sessionId, { writeFile = true } 
       config: { ...usage, portable: currentSettings?.portable || null },
       sessionId: cleanSid,
       strictSessionMatch: Boolean(cleanSid),
-      writeFile
+      writeFile,
+      keepStoreOpen: true
     });
   });
 }
@@ -761,6 +762,9 @@ if (process.argv.includes('--close')) {
     await Promise.allSettled([...sessions.values()].filter(s => !s.closed).map(s => s.teardownOverlay(teardownTimeout)));
     for (const session of sessions.values()) session.ws.close();
     sessions.clear();
+    if (typeof usageIndexModule?.closeUsageStore === 'function') {
+      try { usageIndexModule.closeUsageStore(); } catch { /* ignore shutdown cleanup error */ }
+    }
     lastError = 'stopped';
     writeStatus();
   }

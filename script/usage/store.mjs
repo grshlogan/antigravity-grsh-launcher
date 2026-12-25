@@ -23,6 +23,27 @@ function sleepMs(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+const syncSleepArray = typeof SharedArrayBuffer === 'function' && typeof Atomics?.wait === 'function'
+  ? new Int32Array(new SharedArrayBuffer(4))
+  : null;
+
+function sleepSyncMs(delayMs) {
+  const ms = Math.max(0, Math.min(250, Math.trunc(Number(delayMs) || 0)));
+  if (ms <= 0) return;
+  if (syncSleepArray) {
+    try {
+      Atomics.wait(syncSleepArray, 0, 0, ms);
+      return;
+    } catch {
+      // Fallback only if Atomics.wait is disallowed on the current thread.
+    }
+  }
+  const waitUntil = Date.now() + ms;
+  while (Date.now() < waitUntil) {
+    // Bounded fallback when SharedArrayBuffer/Atomics.wait is unavailable.
+  }
+}
+
 function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   if (pid === process.pid) return true;
@@ -67,10 +88,7 @@ export function atomicWriteText(targetPath, text) {
       } catch (err) {
         lastErr = err;
         if (err && (err.code === 'EPERM' || err.code === 'EACCES' || err.code === 'EBUSY') && attempt < 3) {
-          const waitUntil = Date.now() + 15 * (attempt + 1);
-          while (Date.now() < waitUntil) {
-            // Short bounded spin for transient Windows AV/reader handle release.
-          }
+          sleepSyncMs(15 * (attempt + 1));
           continue;
         }
         throw err;
@@ -279,6 +297,7 @@ function initSchema(db) {
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = NORMAL;
     PRAGMA busy_timeout = 3000;
+    PRAGMA cache_size = -8000;
 
     CREATE TABLE IF NOT EXISTS index_meta (
       key TEXT PRIMARY KEY,
@@ -289,6 +308,8 @@ function initSchema(db) {
       session_id TEXT PRIMARY KEY,
       db_mtime_ms REAL NOT NULL,
       db_size_bytes INTEGER NOT NULL,
+      wal_mtime_ms REAL NOT NULL DEFAULT 0,
+      wal_size_bytes INTEGER NOT NULL DEFAULT 0,
       transcript_mtime_ms REAL NOT NULL,
       transcript_size_bytes INTEGER NOT NULL,
       pricing_sig TEXT NOT NULL,
@@ -312,9 +333,11 @@ function initSchema(db) {
     );
   `);
 
-  // Lossless additive migration for v1 cached_sessions tables.
+  // Lossless additive migration for v1/v2 cached_sessions tables.
   const cachedCols = getColumnSet(db, 'cached_sessions');
   const additiveCols = [
+    ['wal_mtime_ms', 'REAL NOT NULL DEFAULT 0'],
+    ['wal_size_bytes', 'INTEGER NOT NULL DEFAULT 0'],
     ['source_present', 'INTEGER NOT NULL DEFAULT 1'],
     ['lifecycle_state', "TEXT NOT NULL DEFAULT 'idle'"],
     ['project_id', "TEXT NOT NULL DEFAULT ''"],
@@ -546,7 +569,7 @@ export function openUsageIndex(stateDir, { readOnly = false } = {}) {
     : new DatabaseSync(indexPath);
 
   if (readOnly) {
-    try { db.exec('PRAGMA busy_timeout = 1000;'); } catch { /* ignore */ }
+    try { db.exec('PRAGMA busy_timeout = 1000; PRAGMA cache_size = -8000;'); } catch { /* ignore */ }
   } else {
     initSchema(db);
   }
@@ -560,12 +583,15 @@ export function openUsageIndex(stateDir, { readOnly = false } = {}) {
     'session_annotations',
   ]);
   const cachedCols = readOnly ? getColumnSet(db, 'cached_sessions') : new Set([
+    'wal_mtime_ms',
+    'wal_size_bytes',
     'source_present',
     'lifecycle_state',
     'project_id',
     'archived_at_ms',
     'deleted_detected_at_ms',
   ]);
+  const hasWalCols = cachedCols.has('wal_mtime_ms') && cachedCols.has('wal_size_bytes');
   const hasV2CachedCols = cachedCols.has('source_present')
     && cachedCols.has('lifecycle_state')
     && cachedCols.has('project_id')
@@ -580,20 +606,42 @@ export function openUsageIndex(stateDir, { readOnly = false } = {}) {
     ? null
     : db.prepare('INSERT INTO index_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
 
+  const walSelectExpr = hasWalCols
+    ? 'wal_mtime_ms, wal_size_bytes,'
+    : '0 AS wal_mtime_ms, 0 AS wal_size_bytes,';
+
+  const cachedMetaSelectCols = hasV2CachedCols
+    ? `session_id, db_mtime_ms, db_size_bytes,
+       ${walSelectExpr}
+       transcript_mtime_ms, transcript_size_bytes,
+       pricing_sig, parser_version, updated_at_ms,
+       source_present, lifecycle_state, project_id,
+       archived_at_ms, deleted_detected_at_ms`
+    : `session_id, db_mtime_ms, db_size_bytes,
+       ${walSelectExpr}
+       transcript_mtime_ms, transcript_size_bytes,
+       pricing_sig, parser_version, updated_at_ms,
+       1 AS source_present, 'idle' AS lifecycle_state, '' AS project_id,
+       NULL AS archived_at_ms, NULL AS deleted_detected_at_ms`;
+
   const cachedSelectCols = hasV2CachedCols
     ? `session_id, db_mtime_ms, db_size_bytes,
+       ${walSelectExpr}
        transcript_mtime_ms, transcript_size_bytes,
        pricing_sig, parser_version,
        session_json, steps_json, context_json, updated_at_ms,
        source_present, lifecycle_state, project_id,
        archived_at_ms, deleted_detected_at_ms`
     : `session_id, db_mtime_ms, db_size_bytes,
+       ${walSelectExpr}
        transcript_mtime_ms, transcript_size_bytes,
        pricing_sig, parser_version,
        session_json, steps_json, context_json, updated_at_ms,
        1 AS source_present, 'idle' AS lifecycle_state, '' AS project_id,
        NULL AS archived_at_ms, NULL AS deleted_detected_at_ms`;
 
+  const stmtGetAllCachedMeta = db.prepare(`SELECT ${cachedMetaSelectCols} FROM cached_sessions`);
+  const stmtGetCachedMetaById = db.prepare(`SELECT ${cachedMetaSelectCols} FROM cached_sessions WHERE session_id = ?`);
   const stmtGetAllCached = db.prepare(`SELECT ${cachedSelectCols} FROM cached_sessions`);
   const stmtGetCached = db.prepare(`SELECT ${cachedSelectCols} FROM cached_sessions WHERE session_id = ?`);
   const stmtUpsertCached = readOnly
@@ -601,15 +649,18 @@ export function openUsageIndex(stateDir, { readOnly = false } = {}) {
     : db.prepare(`
       INSERT INTO cached_sessions (
         session_id, db_mtime_ms, db_size_bytes,
+        wal_mtime_ms, wal_size_bytes,
         transcript_mtime_ms, transcript_size_bytes,
         pricing_sig, parser_version,
         session_json, steps_json, context_json, updated_at_ms,
         source_present, lifecycle_state, project_id,
         archived_at_ms, deleted_detected_at_ms
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(session_id) DO UPDATE SET
         db_mtime_ms = excluded.db_mtime_ms,
         db_size_bytes = excluded.db_size_bytes,
+        wal_mtime_ms = excluded.wal_mtime_ms,
+        wal_size_bytes = excluded.wal_size_bytes,
         transcript_mtime_ms = excluded.transcript_mtime_ms,
         transcript_size_bytes = excluded.transcript_size_bytes,
         pricing_sig = excluded.pricing_sig,
@@ -893,6 +944,192 @@ export function openUsageIndex(stateDir, { readOnly = false } = {}) {
     return { activeAccountId: cleanId, activeAccountSinceMs: prevSince };
   }
 
+  const stmtGetCachedSessionParentMeta = db.prepare(
+    hasSessionAnnotations
+      ? `SELECT cs.session_id,
+                json_extract(cs.session_json, '$.saved_parent_session_id') AS saved_parent_session_id,
+                json_extract(cs.session_json, '$.parent_ref_uuids') AS parent_ref_uuids_json,
+                COALESCE(json_extract(cs.session_json, '$.last_modified_ms'), cs.updated_at_ms, 0) AS last_modified_ms,
+                ${hasV2CachedCols ? 'cs.source_present' : '1 AS source_present'},
+                COALESCE(sa.exclude_from_totals, 0) AS exclude_from_totals
+         FROM cached_sessions cs
+         LEFT JOIN session_annotations sa ON sa.session_id = cs.session_id`
+      : `SELECT cs.session_id,
+                json_extract(cs.session_json, '$.saved_parent_session_id') AS saved_parent_session_id,
+                json_extract(cs.session_json, '$.parent_ref_uuids') AS parent_ref_uuids_json,
+                COALESCE(json_extract(cs.session_json, '$.last_modified_ms'), cs.updated_at_ms, 0) AS last_modified_ms,
+                ${hasV2CachedCols ? 'cs.source_present' : '1 AS source_present'},
+                0 AS exclude_from_totals
+         FROM cached_sessions cs`,
+  );
+
+  const stmtGetAllTtlObservations = db.prepare(
+    hasSessionAnnotations
+      ? `SELECT cs.session_id,
+                json_extract(cs.context_json, '$.ttl_observations') AS obs_json,
+                COALESCE(sa.exclude_from_totals, 0) AS exclude_from_totals
+         FROM cached_sessions cs
+         LEFT JOIN session_annotations sa ON sa.session_id = cs.session_id`
+      : `SELECT cs.session_id,
+                json_extract(cs.context_json, '$.ttl_observations') AS obs_json,
+                0 AS exclude_from_totals
+         FROM cached_sessions cs`,
+  );
+
+  const stmtGetLedgerAccountModelAgg = hasLedgerSteps
+    ? db.prepare(
+      hasSessionAnnotations
+        ? `SELECT ls.account_id,
+                  COALESCE(ls.fp_hash, '') AS fp_hash,
+                  ls.model_id,
+                  COUNT(*) AS steps_count,
+                  COALESCE(SUM(ls.total_tokens), 0) AS total_tokens,
+                  COALESCE(SUM(CASE WHEN ls.cost_usd_est > 0 THEN ls.cost_usd_est ELSE 0 END), 0.0) AS cost_usd_est,
+                  MIN(CASE WHEN ls.ts_ms > 0 THEN ls.ts_ms ELSE NULL END) AS first_seen_ms,
+                  MAX(CASE WHEN ls.ts_ms > 0 THEN ls.ts_ms ELSE 0 END) AS last_seen_ms
+           FROM ledger_steps ls
+           LEFT JOIN session_annotations sa ON sa.session_id = ls.session_id
+           WHERE ls.is_fork_deduped = 0
+             AND COALESCE(sa.exclude_from_totals, 0) = 0
+           GROUP BY ls.account_id, COALESCE(ls.fp_hash, ''), ls.model_id`
+        : `SELECT ls.account_id,
+                  COALESCE(ls.fp_hash, '') AS fp_hash,
+                  ls.model_id,
+                  COUNT(*) AS steps_count,
+                  COALESCE(SUM(ls.total_tokens), 0) AS total_tokens,
+                  COALESCE(SUM(CASE WHEN ls.cost_usd_est > 0 THEN ls.cost_usd_est ELSE 0 END), 0.0) AS cost_usd_est,
+                  MIN(CASE WHEN ls.ts_ms > 0 THEN ls.ts_ms ELSE NULL END) AS first_seen_ms,
+                  MAX(CASE WHEN ls.ts_ms > 0 THEN ls.ts_ms ELSE 0 END) AS last_seen_ms
+           FROM ledger_steps ls
+           WHERE ls.is_fork_deduped = 0
+           GROUP BY ls.account_id, COALESCE(ls.fp_hash, ''), ls.model_id`,
+    )
+    : null;
+
+  const stmtGetLedgerUnattributedSessions = hasLedgerSteps
+    ? db.prepare(
+      hasSessionAnnotations
+        ? `SELECT DISTINCT ls.session_id, ls.account_id
+           FROM ledger_steps ls
+           LEFT JOIN session_annotations sa ON sa.session_id = ls.session_id
+           WHERE ls.is_fork_deduped = 0
+             AND COALESCE(sa.exclude_from_totals, 0) = 0`
+        : `SELECT DISTINCT ls.session_id, ls.account_id
+           FROM ledger_steps ls
+           WHERE ls.is_fork_deduped = 0`,
+    )
+    : null;
+
+  const stmtGetEmptySessionIds = hasLedgerSteps
+    ? db.prepare(
+      hasSessionAnnotations
+        ? `SELECT cs.session_id,
+                  COALESCE(sattr.account_id, 'unattributed') AS fallback_account_id
+           FROM cached_sessions cs
+           LEFT JOIN session_annotations sa ON sa.session_id = cs.session_id
+           LEFT JOIN session_attribution sattr ON sattr.session_id = cs.session_id
+           WHERE COALESCE(sa.exclude_from_totals, 0) = 0
+             AND NOT EXISTS (
+               SELECT 1 FROM ledger_steps ls
+               WHERE ls.session_id = cs.session_id AND ls.is_fork_deduped = 0
+             )`
+        : `SELECT cs.session_id,
+                  COALESCE(sattr.account_id, 'unattributed') AS fallback_account_id
+           FROM cached_sessions cs
+           LEFT JOIN session_attribution sattr ON sattr.session_id = cs.session_id
+           WHERE NOT EXISTS (
+             SELECT 1 FROM ledger_steps ls
+             WHERE ls.session_id = cs.session_id AND ls.is_fork_deduped = 0
+           )`,
+    )
+    : null;
+
+  const stmtGetLedgerStepsForAccount = hasLedgerSteps
+    ? db.prepare(
+      hasSessionAnnotations
+        ? `SELECT ls.ts_ms, ls.model_id, ls.total_tokens, ls.cost_usd_est, ls.account_id, ls.is_fork_deduped
+           FROM ledger_steps ls
+           LEFT JOIN session_annotations sa ON sa.session_id = ls.session_id
+           WHERE ls.is_fork_deduped = 0
+             AND COALESCE(sa.exclude_from_totals, 0) = 0
+             AND ls.account_id = ?
+           ORDER BY ls.ts_ms ASC, ls.step_idx ASC`
+        : `SELECT ls.ts_ms, ls.model_id, ls.total_tokens, ls.cost_usd_est, ls.account_id, ls.is_fork_deduped
+           FROM ledger_steps ls
+           WHERE ls.is_fork_deduped = 0
+             AND ls.account_id = ?
+           ORDER BY ls.ts_ms ASC, ls.step_idx ASC`,
+    )
+    : null;
+
+  const stmtGetLedgerRecentSpeedRows = hasLedgerSteps
+    ? db.prepare(
+      hasSessionAnnotations
+        ? `SELECT ls.ts_ms, ls.visible_output, ls.thinking, ls.billed_output, ls.total_tokens,
+                  ls.ttft_ms, ls.decode_ms, ls.latency_ms, ls.tps_e2e, ls.tps_decode,
+                  ls.filter_reason, ls.is_fork_deduped
+           FROM ledger_steps ls
+           LEFT JOIN session_annotations sa ON sa.session_id = ls.session_id
+           WHERE ls.is_fork_deduped = 0
+             AND COALESCE(sa.exclude_from_totals, 0) = 0
+             AND ls.ts_ms >= ?
+           ORDER BY ls.ts_ms ASC`
+        : `SELECT ls.ts_ms, ls.visible_output, ls.thinking, ls.billed_output, ls.total_tokens,
+                  ls.ttft_ms, ls.decode_ms, ls.latency_ms, ls.tps_e2e, ls.tps_decode,
+                  ls.filter_reason, ls.is_fork_deduped
+           FROM ledger_steps ls
+           WHERE ls.is_fork_deduped = 0
+             AND ls.ts_ms >= ?
+           ORDER BY ls.ts_ms ASC`,
+    )
+    : null;
+
+  const stmtGetLedgerLatestValidSpeedRows = hasLedgerSteps
+    ? db.prepare(
+      hasSessionAnnotations
+        ? `SELECT ls.ts_ms, ls.visible_output, ls.thinking, ls.billed_output, ls.total_tokens,
+                  ls.ttft_ms, ls.decode_ms, ls.latency_ms, ls.tps_e2e, ls.tps_decode,
+                  ls.filter_reason, ls.is_fork_deduped
+           FROM ledger_steps ls
+           LEFT JOIN session_annotations sa ON sa.session_id = ls.session_id
+           WHERE ls.is_fork_deduped = 0
+             AND COALESCE(sa.exclude_from_totals, 0) = 0
+             AND (ls.tps_e2e IS NOT NULL OR ls.tps_decode IS NOT NULL)
+           ORDER BY ls.ts_ms DESC
+           LIMIT ?`
+        : `SELECT ls.ts_ms, ls.visible_output, ls.thinking, ls.billed_output, ls.total_tokens,
+                  ls.ttft_ms, ls.decode_ms, ls.latency_ms, ls.tps_e2e, ls.tps_decode,
+                  ls.filter_reason, ls.is_fork_deduped
+           FROM ledger_steps ls
+           WHERE ls.is_fork_deduped = 0
+             AND (ls.tps_e2e IS NOT NULL OR ls.tps_decode IS NOT NULL)
+           ORDER BY ls.ts_ms DESC
+           LIMIT ?`,
+    )
+    : null;
+
+  function getAllCachedMeta() {
+    const map = new Map();
+    let rows = [];
+    try {
+      rows = stmtGetAllCachedMeta.all();
+    } catch {
+      return map;
+    }
+    for (const row of rows) {
+      map.set(row.session_id, row);
+    }
+    return map;
+  }
+
+  function getCachedSessionMeta(sessionId) {
+    try {
+      return stmtGetCachedMetaById.get(sessionId) || null;
+    } catch {
+      return null;
+    }
+  }
+
   function getAllCachedSessions() {
     const map = new Map();
     let rows = [];
@@ -921,6 +1158,8 @@ export function openUsageIndex(stateDir, { readOnly = false } = {}) {
       entry.session_id,
       Number(entry.db_mtime_ms || 0),
       Math.trunc(Number(entry.db_size_bytes || 0)),
+      Number(entry.wal_mtime_ms || 0),
+      Math.trunc(Number(entry.wal_size_bytes || 0)),
       Number(entry.transcript_mtime_ms || 0),
       Math.trunc(Number(entry.transcript_size_bytes || 0)),
       String(entry.pricing_sig || ''),
@@ -943,7 +1182,7 @@ export function openUsageIndex(stateDir, { readOnly = false } = {}) {
 
   function updateCachedSessionLifecycle(sessionId, patch = {}) {
     if (readOnly || !sessionId) return;
-    const existing = getCachedSession(sessionId);
+    const existing = getCachedSessionMeta(sessionId);
     if (!existing) return;
     const sourcePresent = patch.source_present !== undefined
       ? (patch.source_present ? 1 : 0)
@@ -1044,7 +1283,7 @@ export function openUsageIndex(stateDir, { readOnly = false } = {}) {
   function markMissingSessionsDeleted(activeSessionIdSet, nowMs = Date.now()) {
     if (readOnly) return 0;
     const ts = toNonNegInt(nowMs, Date.now());
-    const rows = stmtGetAllCached.all();
+    const rows = stmtGetAllCachedMeta.all();
     let marked = 0;
     for (const row of rows) {
       if (Number(row.source_present) === 1 && !activeSessionIdSet.has(row.session_id)) {
@@ -1100,6 +1339,116 @@ export function openUsageIndex(stateDir, { readOnly = false } = {}) {
     if (!stmtGetSessionLedgerSteps || !sessionId) return [];
     try {
       return stmtGetSessionLedgerSteps.all(String(sessionId));
+    } catch {
+      return [];
+    }
+  }
+
+  function getCachedSessionParentMeta() {
+    try {
+      const rows = stmtGetCachedSessionParentMeta.all();
+      return rows.map(r => {
+        let parentRefUuids = [];
+        if (typeof r.parent_ref_uuids_json === 'string' && r.parent_ref_uuids_json.trim()) {
+          try {
+            const parsed = JSON.parse(r.parent_ref_uuids_json);
+            if (Array.isArray(parsed)) {
+              parentRefUuids = parsed.filter(u => typeof u === 'string' && u.trim());
+            }
+          } catch {
+            parentRefUuids = [];
+          }
+        }
+        return {
+          session_id: String(r.session_id || ''),
+          saved_parent_session_id: typeof r.saved_parent_session_id === 'string' && r.saved_parent_session_id.trim()
+            ? r.saved_parent_session_id.trim()
+            : null,
+          parent_ref_uuids: parentRefUuids,
+          last_modified_ms: toNonNegInt(r.last_modified_ms, 0),
+          source_present: Number(r.source_present ?? 1) !== 0,
+          exclude_from_totals: Number(r.exclude_from_totals ?? 0) !== 0,
+        };
+      });
+    } catch {
+      return [];
+    }
+  }
+
+  function getAllTtlObservations({ activeSessionIdSet = null, includeExcluded = false } = {}) {
+    const out = [];
+    try {
+      const rows = stmtGetAllTtlObservations.all();
+      for (const r of rows) {
+        if (!includeExcluded && Number(r.exclude_from_totals ?? 0) !== 0) continue;
+        if (activeSessionIdSet instanceof Set && !activeSessionIdSet.has(String(r.session_id))) continue;
+        if (typeof r.obs_json !== 'string' || !r.obs_json.trim()) continue;
+        try {
+          const parsed = JSON.parse(r.obs_json);
+          if (Array.isArray(parsed)) {
+            for (const obs of parsed) out.push(obs);
+          }
+        } catch {
+          // Ignore malformed observation payload.
+        }
+      }
+    } catch {
+      return [];
+    }
+    return out;
+  }
+
+  function getLedgerAccountModelAggregates() {
+    if (!stmtGetLedgerAccountModelAgg) return [];
+    try {
+      return stmtGetLedgerAccountModelAgg.all();
+    } catch {
+      return [];
+    }
+  }
+
+  function getLedgerSessionAccountPairs() {
+    if (!stmtGetLedgerUnattributedSessions) return [];
+    try {
+      return stmtGetLedgerUnattributedSessions.all();
+    } catch {
+      return [];
+    }
+  }
+
+  function getEmptySessionsMeta() {
+    if (!stmtGetEmptySessionIds) return [];
+    try {
+      return stmtGetEmptySessionIds.all();
+    } catch {
+      return [];
+    }
+  }
+
+  function getLedgerStepsForAccount(accountId) {
+    if (!stmtGetLedgerStepsForAccount || !accountId) return [];
+    try {
+      return stmtGetLedgerStepsForAccount.all(String(accountId));
+    } catch {
+      return [];
+    }
+  }
+
+  function getLedgerRecentSpeedRows(sinceMs) {
+    if (!stmtGetLedgerRecentSpeedRows) return [];
+    try {
+      const cutoff = Number.isFinite(Number(sinceMs)) ? Math.floor(Number(sinceMs)) : 0;
+      return stmtGetLedgerRecentSpeedRows.all(cutoff);
+    } catch {
+      return [];
+    }
+  }
+
+  function getLedgerLatestValidSpeedRows(limit = 20) {
+    if (!stmtGetLedgerLatestValidSpeedRows) return [];
+    try {
+      const lim = Math.max(1, Math.min(200, Math.trunc(Number(limit) || 20)));
+      return stmtGetLedgerLatestValidSpeedRows.all(lim);
     } catch {
       return [];
     }
@@ -1610,8 +1959,12 @@ export function openUsageIndex(stateDir, { readOnly = false } = {}) {
     setMeta,
     ensureLedgerBaseline,
     syncActiveAccountMeta,
+    getAllCachedMeta,
+    getCachedSessionMeta,
     getAllCachedSessions,
     getCachedSession,
+    getCachedSessionParentMeta,
+    getAllTtlObservations,
     upsertCachedSession,
     updateCachedSessionLifecycle,
     markMissingSessionsDeleted,
@@ -1620,6 +1973,12 @@ export function openUsageIndex(stateDir, { readOnly = false } = {}) {
     clearCachedSessions,
     getAllLedgerSteps,
     getSessionLedgerSteps,
+    getLedgerAccountModelAggregates,
+    getLedgerSessionAccountPairs,
+    getEmptySessionsMeta,
+    getLedgerStepsForAccount,
+    getLedgerRecentSpeedRows,
+    getLedgerLatestValidSpeedRows,
     upsertLedgerStep,
     updateStepCost,
     assignSessionStepsAccount,
