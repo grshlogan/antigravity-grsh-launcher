@@ -147,7 +147,7 @@ pub struct CachedCurvePrepared {
     pub compaction_indices: Arc<[usize]>,
     pub stage_runs: Arc<[(usize, usize, String)]>,
     pub minimap_ctx_decimated: Arc<[(usize, f64)]>,
-    pub full_ctx_max: f64,
+    pub full_ctx_peak: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -431,6 +431,7 @@ pub struct UsagePageState {
     pub dashboard_loaded_at: Option<Instant>,
     pub ledger: UsageLedger,
     pub accounts_quiet_refreshing: bool,
+    pub(crate) snapshot_delete: crate::usage_snapshot_delete::SnapshotDelete,
     pub last_auto_probe_refresh_ms: Option<u64>,
     pub last_auto_probe_due_ms: Option<u64>,
     pub auto_probe_due_retry_count: u32,
@@ -466,6 +467,8 @@ pub struct UsagePageState {
     pub overview_expand_cache: bool,
     pub overview_expand_models: bool,
     pub sessions_filters_open: bool,
+    pub sessions_range: String,
+    pub context_chart_cap_tokens: u64,
     pub sessions_detail_tab: SessionDetailTab,
     pub collapsed_projects: BTreeSet<String>,
     pub expanded_session_trees: BTreeSet<String>,
@@ -475,6 +478,8 @@ pub struct UsagePageState {
     pub accounts_expand_capsule: bool,
     pub accounts_expand_maintenance: bool,
     pub selected_calibration_formula: BTreeMap<String, String>,
+    // The derived comparison is not one of B11's durable calibration formulas.
+    pub(crate) session_only_calibration: BTreeSet<String>,
     // Interactive 3-curve timeline viewport state
     pub curve_viewport: SessionCurveViewport,
     pub curve_session_id: Option<String>,
@@ -526,6 +531,7 @@ impl UsagePageState {
             dashboard_loaded_at: None,
             ledger: empty_usage_ledger(),
             accounts_quiet_refreshing: false,
+            snapshot_delete: Default::default(),
             last_auto_probe_refresh_ms: None,
             last_auto_probe_due_ms: None,
             auto_probe_due_retry_count: 0,
@@ -539,7 +545,7 @@ impl UsagePageState {
             annotation_pinned: false,
             annotation_exclude_from_totals: false,
             assign_cascade_subagents: true,
-            annotation_cascade_subagents: true,
+            annotation_cascade_subagents: false,
             annotation_saving: false,
             copied_session_id: None,
             solo_window_modal: None,
@@ -567,6 +573,8 @@ impl UsagePageState {
             overview_expand_cache: false,
             overview_expand_models: false,
             sessions_filters_open: false,
+            sessions_range: "all".into(),
+            context_chart_cap_tokens: ag_settings::ui_prefs::DEFAULT_CONTEXT_CHART_CAP_TOKENS,
             sessions_detail_tab: SessionDetailTab::Turns,
             collapsed_projects: BTreeSet::new(),
             expanded_session_trees: BTreeSet::new(),
@@ -576,6 +584,7 @@ impl UsagePageState {
             accounts_expand_capsule: false,
             accounts_expand_maintenance: false,
             selected_calibration_formula: BTreeMap::new(),
+            session_only_calibration: BTreeSet::new(),
             curve_viewport: SessionCurveViewport::default(),
             curve_session_id: None,
             curve_cache: None,
@@ -588,6 +597,20 @@ impl UsagePageState {
             last_cli_auth_required: false,
             last_export_path: None,
         }
+    }
+
+    pub(crate) fn active_range(&self) -> &str {
+        if self.sub_view == UsageSubView::Sessions {
+            &self.sessions_range
+        } else {
+            &self.filters.range
+        }
+    }
+
+    pub(crate) fn query_filters(&self) -> UsageFilters {
+        let mut filters = self.filters.clone();
+        filters.range = self.active_range().to_string();
+        filters
     }
 
     pub fn is_busy(&self) -> bool {

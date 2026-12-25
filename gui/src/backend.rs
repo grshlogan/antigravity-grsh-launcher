@@ -606,6 +606,14 @@ mod settings_contract_tests {
     use super::*;
 
     #[test]
+    fn assert_gui_action_contract() {
+        assert_eq!(ACTIONS.len(), 67);
+        assert_eq!(ACTIONS[64], "DeleteUsageQuotaSnapshot");
+        assert_eq!(ACTIONS[65], "SaveUiPreferences");
+        assert_eq!(ACTIONS[66], "InitializeWorkspace");
+    }
+
+    #[test]
     fn native_rust_control_runs_without_scripts_and_supports_v06_proxy_and_hotspot_actions() {
         let directory = tempfile::tempdir().expect("temporary settings fixture");
         ag_settings::initialize(directory.path()).expect("valid isolated settings");
@@ -695,9 +703,8 @@ mod settings_contract_tests {
             assert_eq!(res["error"]["code"], expected_code);
         }
 
-        assert_eq!(ACTIONS.len(), 65);
+        assert_gui_action_contract();
         assert!(!ACTIONS.contains(&"RecordUsageQuotaSnapshot"));
-        assert!(ACTIONS.contains(&"DeleteUsageQuotaSnapshot"));
         assert!(ACTIONS.contains(&"GetCliIntegration"));
         assert!(ACTIONS.contains(&"SetUsageSoloWindow"));
         assert!(ACTIONS.contains(&"RunAutoUsageQuotaProbe"));

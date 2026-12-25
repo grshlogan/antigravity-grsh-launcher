@@ -12,19 +12,12 @@ use std::{
     sync::Arc,
 };
 
-/// Default Y-axis ceiling for Session Detail `① 上下文占用` so mid-sized sessions do not look
-/// artificially saturated at 100%. Expands dynamically whenever an actual step exceeds 550K.
-pub const CONTEXT_Y_AXIS_BASELINE_TOKENS: f64 = 550_000.0;
-
 /// Reference line marking the approximate auto-compaction threshold on `① 上下文占用`.
 pub const CONTEXT_AUTO_COMPACT_TOKENS: f64 = 512_000.0;
 
-pub fn compute_context_y_ceiling(peak_tokens: f64) -> f64 {
-    if peak_tokens.is_finite() && peak_tokens > CONTEXT_Y_AXIS_BASELINE_TOKENS {
-        peak_tokens
-    } else {
-        CONTEXT_Y_AXIS_BASELINE_TOKENS
-    }
+/// Uses the configured Y-axis baseline, expanding only when the actual peak exceeds it.
+pub fn compute_context_y_ceiling(peak_tokens: f64, baseline_tokens: u64) -> f64 {
+    peak_tokens.max(baseline_tokens as f64)
 }
 
 pub fn fnv1a_byte(hash: &mut u64, b: u8) {
@@ -200,10 +193,11 @@ mod tests {
 
     #[test]
     fn context_y_ceiling_keeps_550k_baseline_and_expands_above_peak() {
-        assert_eq!(compute_context_y_ceiling(0.0), 550_000.0);
-        assert_eq!(compute_context_y_ceiling(321_200.0), 550_000.0);
-        assert_eq!(compute_context_y_ceiling(550_000.0), 550_000.0);
-        assert_eq!(compute_context_y_ceiling(620_000.0), 620_000.0);
-        assert_eq!(compute_context_y_ceiling(f64::NAN), 550_000.0);
+        assert_eq!(compute_context_y_ceiling(0.0, 550_000), 550_000.0);
+        assert_eq!(compute_context_y_ceiling(321_200.0, 550_000), 550_000.0);
+        assert_eq!(compute_context_y_ceiling(550_000.0, 550_000), 550_000.0);
+        assert_eq!(compute_context_y_ceiling(620_000.0, 550_000), 620_000.0);
+        assert_eq!(compute_context_y_ceiling(f64::NAN, 550_000), 550_000.0);
+        assert_eq!(compute_context_y_ceiling(620_000.0, 1_000_000), 1_000_000.0);
     }
 }

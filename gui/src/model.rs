@@ -503,6 +503,14 @@ pub struct CoreStatus {
     pub hotspot_fallback_port: u16,
     #[serde(default)]
     pub hotspot_passphrase_configured: bool,
+    #[serde(default, rename = "link_speed_mbps")]
+    pub hotspot_link_speed_mbps: Option<u64>,
+    #[serde(default, rename = "active_band")]
+    pub hotspot_active_band: Option<String>,
+    #[serde(default, rename = "band_5ghz_supported")]
+    pub hotspot_band_5ghz_supported: Option<bool>,
+    #[serde(default, rename = "recent_11004_count")]
+    pub hotspot_recent_11004_count: Option<u32>,
     #[serde(default)]
     pub hotspot_error: Option<HotspotError>,
 
@@ -577,6 +585,10 @@ impl Default for CoreStatus {
             hotspot_fallback_enabled: true,
             hotspot_fallback_port: 17995,
             hotspot_passphrase_configured: false,
+            hotspot_link_speed_mbps: None,
+            hotspot_active_band: None,
+            hotspot_band_5ghz_supported: None,
+            hotspot_recent_11004_count: None,
             hotspot_error: None,
 
             settings_valid: None,

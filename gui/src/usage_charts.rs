@@ -14,7 +14,7 @@ use gpui_kit::{
     MouseButton, ParentElement as _, PathBuilder, Pixels, Role, ScrollDelta, SharedString,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, canvas,
     component::{
-        ActiveTheme as _,
+        ActiveTheme as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         h_flex, v_flex,
     },
@@ -417,8 +417,7 @@ fn build_prepared_curve_cache(
 
     let first_step_idx = step_series.first().map(|p| p.step_idx).unwrap_or(0);
     let last_step_idx = step_series.last().map(|p| p.step_idx).unwrap_or(0);
-    let raw_full_ctx_max = peak_context.unwrap_or(0) as f64;
-    let full_ctx_max = crate::usage_chart_cache::compute_context_y_ceiling(raw_full_ctx_max);
+    let full_ctx_peak = peak_context.unwrap_or(0) as f64;
     let distinct_accounts = ordered_accounts.len();
     let minimap_ctx_decimated = Arc::from(decimate_polyline_minmax(&ctx_vals, 720));
 
@@ -446,7 +445,7 @@ fn build_prepared_curve_cache(
         compaction_indices: Arc::from(compaction_indices),
         stage_runs: Arc::from(stage_runs),
         minimap_ctx_decimated,
-        full_ctx_max,
+        full_ctx_peak,
     }
 }
 
@@ -991,7 +990,10 @@ impl ControlPanelView {
                 .iter()
                 .filter_map(|v| *v)
                 .fold(0.0_f64, f64::max);
-            let ctx_scale_max = crate::usage_chart_cache::compute_context_y_ceiling(ctx_peak);
+            let ctx_scale_max = crate::usage_chart_cache::compute_context_y_ceiling(
+                ctx_peak,
+                self.usage.context_chart_cap_tokens,
+            );
             let (ttft_scale_max, ttft_raw_max, ttft_clipped) =
                 compute_soft_cap_max(&prepared.ttft_vals[v_start..v_end], 100.0);
             let max_tps = prepared.tps_vals[v_start..v_end]
@@ -1266,7 +1268,10 @@ impl ControlPanelView {
             let runs_arc = prepared.stage_runs.clone();
             let comp_arc = prepared.compaction_indices.clone();
             let minimap_ctx_pts = prepared.minimap_ctx_decimated.clone();
-            let full_ctx_max = prepared.full_ctx_max;
+            let full_ctx_max = crate::usage_chart_cache::compute_context_y_ceiling(
+                prepared.full_ctx_peak,
+                self.usage.context_chart_cap_tokens,
+            );
             let total_steps = prepared.step_len;
 
             // ---- Plot ①: Context occupancy polyline (550K default baseline + 512K ref line) ----
@@ -1329,6 +1334,12 @@ impl ControlPanelView {
                 fmt_tokens_compact(ctx_scale_max as u64),
                 ctx_pct
             );
+            let base = self.usage.context_chart_cap_tokens;
+            let next_base = match base {
+                550_000 => 1_000_000,
+                1_000_000 => 256_000,
+                _ => 550_000,
+            };
             let ctx_plot = v_flex()
                 .w_full()
                 .gap(px(3.))
@@ -1360,16 +1371,38 @@ impl ControlPanelView {
                                         .child(ctx_ceiling_text),
                                 )
                                 .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap(px(4.))
-                                        .child(
-                                            div()
-                                                .w(px(8.))
-                                                .h(px(1.5))
-                                                .bg(palette.warning_fg.opacity(0.65)),
+                                    Button::new("usage-curve-ctx-baseline")
+                                        .accessibility_id("usage.sessions.context.baseline")
+                                        .accessibility_label(format!(
+                                            "上下文图表纵轴基准 {}，点击切换至 {}",
+                                            fmt_tokens_compact(base),
+                                            fmt_tokens_compact(next_base),
+                                        ))
+                                        .label(format!("基准 {}", fmt_tokens_compact(base)))
+                                        .secondary()
+                                        .xsmall()
+                                        .compact()
+                                        .on_click(cx.listener(move |panel, _, _, cx| {
+                                            panel.change_context_chart_cap(next_base, cx);
+                                        })),
+                                )
+                                .when(
+                                    ctx_scale_max
+                                        >= crate::usage_chart_cache::CONTEXT_AUTO_COMPACT_TOKENS,
+                                    |row| {
+                                        row.child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .child(
+                                                    div()
+                                                        .w(px(8.))
+                                                        .h(px(1.5))
+                                                        .bg(palette.warning_fg.opacity(0.65)),
+                                                )
+                                                .child("512K 压缩线"),
                                         )
-                                        .child("512K 压缩线"),
+                                    },
                                 )
                                 .when(stats.compaction_count > 0, |r| {
                                     r.child(

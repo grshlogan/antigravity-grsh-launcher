@@ -934,7 +934,7 @@ impl ControlPanelView {
             mode: default_mode,
             target_account_id: default_target,
             selected_segment_index: first_seg.map(|s| s.segment_index as usize),
-            cascade_subagents: true,
+            cascade_subagents: self.usage.assign_cascade_subagents,
             restore_confirming: false,
             submitting: false,
             error: None,
@@ -979,7 +979,7 @@ impl ControlPanelView {
             mode: AttributionRangeMode::Segment,
             target_account_id: default_target,
             selected_segment_index: Some(seg_index),
-            cascade_subagents: true,
+            cascade_subagents: self.usage.assign_cascade_subagents,
             restore_confirming: false,
             submitting: false,
             error: None,
@@ -1481,8 +1481,6 @@ impl ControlPanelView {
             self.usage.annotation_tags = snap.annotation.tags.clone();
             self.usage.annotation_pinned = snap.annotation.pinned;
             self.usage.annotation_exclude_from_totals = snap.annotation.exclude_from_totals;
-            self.usage.assign_cascade_subagents = true;
-            self.usage.annotation_cascade_subagents = true;
             let note_val = snap.annotation.note.clone();
             self.usage_inputs
                 .annotation_note_input
@@ -1991,6 +1989,7 @@ impl ControlPanelView {
                             } else {
                                 this.usage.collapsed_projects.insert(k);
                             }
+                            this.queue_ui_preferences_save(cx);
                             cx.notify();
                         });
                     })
@@ -2441,6 +2440,7 @@ impl ControlPanelView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.usage.sessions_detail_tab != tab {
                             this.usage.sessions_detail_tab = tab;
+                            this.queue_ui_preferences_save(cx);
                             cx.notify();
                         }
                     }))
@@ -3084,6 +3084,7 @@ impl ControlPanelView {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.usage.timeline_event_filter = key.to_string();
+                        this.queue_ui_preferences_save(cx);
                         cx.notify();
                     }))
             }),
@@ -3537,6 +3538,7 @@ impl ControlPanelView {
                                         .small()
                                         .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                             this.usage.annotation_cascade_subagents = *checked;
+                                            this.queue_ui_preferences_save(cx);
                                             cx.notify();
                                         })),
                                 )

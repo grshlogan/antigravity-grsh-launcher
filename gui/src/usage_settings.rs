@@ -1027,7 +1027,7 @@ fn unclaimed_short_code(fp: &UnclaimedFingerprint) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn usage_btn(
+pub(crate) fn usage_btn(
     id: impl Into<ElementId>,
     a11y_id: impl Into<SharedString>,
     label: impl Into<SharedString>,
@@ -3735,13 +3735,12 @@ impl ControlPanelView {
             } else {
                 format!("默认周池参考 ${ref_pool_usd:.0}")
             };
-            let selected_formula = self
-                .usage
-                .selected_calibration_formula
-                .get(&acct_id)
-                .map(String::as_str)
-                .unwrap_or(default_formula)
-                .to_string();
+            let selected_formula = if self.usage.session_only_calibration.contains(&acct_id) {
+                "solo_5h_derived_weekly".into()
+            } else {
+                self.usage.selected_calibration_formula.get(&acct_id)
+                    .map(String::as_str).unwrap_or(default_formula).to_string()
+            };
 
             let effective_formula = if has_formula(&selected_formula) {
                 selected_formula.clone()
@@ -3792,9 +3791,13 @@ impl ControlPanelView {
                             })
                             .when(!available, |b| b.text_color(palette.text_disabled))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.usage
-                                    .selected_calibration_formula
-                                    .insert(aid.clone(), fid_owned.clone());
+                                if fid_owned == "solo_5h_derived_weekly" {
+                                    this.usage.session_only_calibration.insert(aid.clone());
+                                } else {
+                                    this.usage.session_only_calibration.remove(&aid);
+                                    this.usage.selected_calibration_formula.insert(aid.clone(), fid_owned.clone());
+                                    this.queue_ui_preferences_save(cx);
+                                }
                                 cx.notify();
                             }))
                         })),
@@ -5870,6 +5873,7 @@ impl ControlPanelView {
                                             .child(format!("{} · 重置 {reset_text}", snap.source)),
                                     ),
                             )
+                            .child(self.render_snapshot_delete(&snap.id, palette, cx))
                             .when(is_family, |row| {
                                 row.child(
                                     Checkbox::new(SharedString::from(format!(
@@ -5925,15 +5929,32 @@ impl ControlPanelView {
                         "usage.disclosure.snapshots",
                         LucideIcon::FileText,
                         "快照历史与独用窗口标记",
-                        "查看额度快照记录，并为家庭池标记独用窗口标定样本",
+                        "查看或删除单条额度快照，并为家庭池标记独用窗口标定样本",
                         expand_snaps,
                         palette,
                         cx.listener(|this, _, _, cx| {
                             this.usage.accounts_expand_snapshots =
                                 !this.usage.accounts_expand_snapshots;
+                            this.queue_ui_preferences_save(cx);
                             cx.notify();
                         }),
                     ))
+                    .when(
+                        expand_snaps && self.usage.snapshot_delete.succeeded(),
+                        |section| {
+                            section.child(
+                                div()
+                                    .id("usage-snapshot-delete-success")
+                                    .test_support()
+                                    .role(Role::Status)
+                                    .aria_label("已删除这条额度快照，并更新账本。")
+                                    .text_size(px(12.))
+                                    .text_color(palette.success_fg)
+                                    .px(px(12.))
+                                    .child("已删除这条额度快照，并更新账本。"),
+                            )
+                        },
+                    )
                     .when_some(snapshots_body, |this, body| this.child(body))
                     .child(div().w_full().h(px(1.)).bg(palette.hairline))
                     .child(Self::render_usage_disclosure_row(
@@ -5947,6 +5968,7 @@ impl ControlPanelView {
                         cx.listener(|this, _, _, cx| {
                             this.usage.accounts_expand_capsule =
                                 !this.usage.accounts_expand_capsule;
+                            this.queue_ui_preferences_save(cx);
                             cx.notify();
                         }),
                     ))
@@ -5963,6 +5985,7 @@ impl ControlPanelView {
                         cx.listener(|this, _, _, cx| {
                             this.usage.accounts_expand_maintenance =
                                 !this.usage.accounts_expand_maintenance;
+                            this.queue_ui_preferences_save(cx);
                             cx.notify();
                         }),
                     ))
@@ -8033,6 +8056,8 @@ impl ControlPanelView {
                                                             .as_mut()
                                                         {
                                                             m.cascade_subagents = *next;
+                                                            this.usage.assign_cascade_subagents = *next;
+                                                            this.queue_ui_preferences_save(cx);
                                                             cx.notify();
                                                         }
                                                     },

@@ -72,6 +72,7 @@ pub struct ControlPanelView {
     pub(crate) settings_inputs: SettingsInputs,
     pub(crate) usage: crate::usage_state::UsagePageState,
     pub(crate) usage_inputs: crate::usage_settings::UsageInputs,
+    pub(crate) ui_prefs: crate::ui_prefs_sync::UiPrefsSync,
     pub(crate) update: crate::update_window::UpdateState,
     pub(crate) update_window_handle: Option<gpui_kit::AnyWindowHandle>,
     pub(crate) update_window_opening: bool,
@@ -274,6 +275,7 @@ impl ControlPanelView {
             settings_inputs,
             usage: crate::usage_state::UsagePageState::new(),
             usage_inputs,
+            ui_prefs: Default::default(),
             update: crate::update_window::UpdateState::default(),
             update_window_handle: None,
             update_window_opening: false,
@@ -342,8 +344,26 @@ impl ControlPanelView {
         };
 
         let root_for_settings = root.clone();
+        let deleted_preview_snapshots =
+            std::sync::Mutex::new(std::collections::BTreeSet::<String>::new());
         let settings_dispatcher: SettingsDispatcher = Arc::new(move |action, payload| {
-            let (dashboard, detail) = crate::usage_state::sample_mock_dashboard();
+            let deleted = deleted_preview_snapshots
+                .lock()
+                .map_err(|_| "预览账本不可用。".to_string())?;
+            let (mut dashboard, detail) = crate::usage_state::sample_mock_dashboard();
+            if let Some(ledger) = dashboard.ledger.as_mut() {
+                ledger
+                    .quota_snapshots
+                    .retain(|snapshot| !deleted.contains(&snapshot.id));
+                ledger
+                    .solo_claimed_snapshot_ids
+                    .retain(|id| !deleted.contains(id));
+            }
+            let mut deleted = Some(deleted);
+            // Do not hold the preview lock across unrelated dispatcher operations.
+            if action != "DeleteUsageQuotaSnapshot" {
+                drop(deleted.take());
+            }
             match action {
                 "GetUsageDashboard" => Ok(serde_json::json!({
                     "ok": true,
@@ -358,6 +378,30 @@ impl ControlPanelView {
                     "ok": true,
                     "data": dashboard.ledger,
                 })),
+                "DeleteUsageQuotaSnapshot" => {
+                    let mut ledger = dashboard.ledger.unwrap_or_default();
+                    let id = payload["id"].as_str().unwrap_or_default();
+                    if !ledger
+                        .quota_snapshots
+                        .iter()
+                        .any(|snapshot| snapshot.id == id)
+                    {
+                        return Ok(serde_json::json!({
+                            "ok": false, "error": {"code": "USAGE_SNAPSHOT_NOT_FOUND"},
+                        }));
+                    }
+                    deleted
+                        .as_mut()
+                        .expect("deletion holds the preview lock")
+                        .insert(id.to_string());
+                    ledger.quota_snapshots.retain(|snapshot| snapshot.id != id);
+                    ledger
+                        .solo_claimed_snapshot_ids
+                        .retain(|snapshot_id| snapshot_id != id);
+                    Ok(
+                        serde_json::json!({"ok": true, "data": {"deleted_id": id, "ledger": ledger}}),
+                    )
+                }
                 "SetUsageQuotaSoloClaimed" => {
                     let mut ledger = dashboard.ledger.unwrap_or_default();
                     let snap_id = payload
@@ -931,6 +975,11 @@ impl ControlPanelView {
     }
 
     pub fn handle_close_request(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.ui_preferences_block_close(cx) {
+            self.close_blocked_notice = Some("正在保存界面偏好，请稍候再关闭面板。".into());
+            cx.notify();
+            return false;
+        }
         if self.state.can_close_window()
             && !self.settings.is_busy()
             && !self.usage.is_busy()
@@ -1157,6 +1206,7 @@ impl ControlPanelView {
         if self.state.page != page {
             self.clear_cli_copied_notice();
             self.state.page = page;
+            self.record_page_preference(cx);
             if page == Page::Settings && !self.settings.is_busy() {
                 if !self.settings.loaded {
                     self.reload_settings_all(Vec::new(), window, cx);
@@ -1179,12 +1229,16 @@ impl ControlPanelView {
     ) {
         let page_changed = self.state.page != Page::Usage;
         let view_changed = self.usage.sub_view != sub_view;
+        let old_range = self.usage.active_range().to_string();
         self.state.page = Page::Usage;
         self.usage.sub_view = sub_view;
-        if (page_changed || !self.usage.loaded) && !self.usage.loading {
+        if (page_changed || !self.usage.loaded || self.usage.active_range() != old_range)
+            && !self.usage.loading
+        {
             self.reload_usage_dashboard(false, cx);
         }
         if page_changed || view_changed {
+            self.record_page_preference(cx);
             self.clear_cli_copied_notice();
             self.sync_usage_ttl_timer(cx);
             cx.notify();
@@ -1244,6 +1298,7 @@ impl ControlPanelView {
     fn select_protocol_filter(&mut self, filter: ProtocolFilter, cx: &mut Context<Self>) {
         if self.state.protocol_filter != filter {
             self.state.protocol_filter = filter;
+            self.queue_ui_preferences_save(cx);
             self.sync_connections_table(cx);
             cx.notify();
         }
@@ -1265,7 +1320,8 @@ impl ControlPanelView {
     }
 
     fn switch_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
-        set_panel_theme_mode(mode, self.root.as_deref(), cx);
+        set_panel_theme_mode(mode, cx);
+        self.queue_ui_preferences_save(cx);
         cx.notify();
     }
 
@@ -2859,6 +2915,14 @@ impl ControlPanelView {
                                     )
                                 }),
                         ),
+                    )
+                    .when_some(
+                        crate::hotspot_diag_view::render_hotspot_diagnostics(
+                            "overview-hotspot-diagnostics",
+                            &self.state.status,
+                            palette,
+                        ),
+                        |row, diagnostics| row.child(diagnostics),
                     )
             })
             .child(div().w_full().h(px(1.)).bg(palette.hairline))

@@ -3,8 +3,7 @@ use gpui_kit::{
     component::{ActiveTheme as _, Theme, ThemeConfig, ThemeMode, ThemeSet},
     px, rgb,
 };
-use serde::{Deserialize, Serialize};
-use std::{fs, path::Path, rc::Rc};
+use std::rc::Rc;
 
 const PANEL_THEMES_JSON: &str = r##"{
   "name": "Antigravity Control · Quiet Precision",
@@ -415,50 +414,8 @@ pub fn install_panel_theme(mode: ThemeMode, cx: &mut App) {
     Theme::change(mode, None, cx);
 }
 
-pub fn set_panel_theme_mode(mode: ThemeMode, root: Option<&Path>, cx: &mut App) {
+pub fn set_panel_theme_mode(mode: ThemeMode, cx: &mut App) {
     Theme::change(mode, None, cx);
-    if let Some(root) = root {
-        save_theme_preference(root, mode);
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-struct ThemePreference {
-    mode: String,
-}
-
-pub fn load_theme_preference(root: &Path) -> ThemeMode {
-    let primary = crate::elevation::resolve_state_dir(root).join("panel-theme.json");
-    let raw = if primary.is_file() {
-        fs::read_to_string(primary)
-    } else {
-        // One-time read fallback for upgrades from legacy proxy/runtime/state layout.
-        fs::read_to_string(root.join("proxy/runtime/state/panel-theme.json"))
-    };
-    let Ok(raw) = raw else {
-        return ThemeMode::Dark;
-    };
-    let Ok(pref) = serde_json::from_str::<ThemePreference>(&raw) else {
-        return ThemeMode::Dark;
-    };
-    if pref.mode.eq_ignore_ascii_case("light") {
-        ThemeMode::Light
-    } else {
-        ThemeMode::Dark
-    }
-}
-
-fn save_theme_preference(root: &Path, mode: ThemeMode) {
-    let path = crate::elevation::resolve_state_dir(root).join("panel-theme.json");
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let pref = ThemePreference {
-        mode: if mode.is_dark() { "dark" } else { "light" }.to_string(),
-    };
-    if let Ok(json) = serde_json::to_string_pretty(&pref) {
-        let _ = ag_settings::atomic_write(&path, json.as_bytes());
-    }
 }
 
 #[cfg(test)]
@@ -473,41 +430,4 @@ pub(crate) fn panel_theme_color_hex(theme_name: &str, color_key: &str) -> Option
         .get(color_key)?
         .as_str()
         .map(ToOwned::to_owned)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn theme_preference_uses_dynamic_state_dir_and_falls_back_once_to_legacy() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path();
-
-        // Missing file defaults to Dark.
-        assert_eq!(load_theme_preference(root), ThemeMode::Dark);
-
-        // One-time read fallback from legacy proxy/runtime/state/panel-theme.json.
-        let legacy = root.join("proxy/runtime/state/panel-theme.json");
-        fs::create_dir_all(legacy.parent().unwrap()).expect("create legacy dir");
-        fs::write(&legacy, r#"{"mode":"light"}"#).expect("write legacy theme");
-        assert_eq!(load_theme_preference(root), ThemeMode::Light);
-
-        // Saving writes strictly to data/state/panel-theme.json and overrides legacy read.
-        save_theme_preference(root, ThemeMode::Dark);
-        assert!(root.join("data/state/panel-theme.json").is_file());
-        assert_eq!(load_theme_preference(root), ThemeMode::Dark);
-
-        // Custom [paths].state in config.toml redirects load/save cleanly.
-        fs::write(
-            root.join("config.toml"),
-            "schema_version = 1\n[paths]\nstate = \"data/alt-state\"\n",
-        )
-        .expect("write config.toml");
-        // Falls back to legacy once because data/alt-state/panel-theme.json does not exist yet.
-        assert_eq!(load_theme_preference(root), ThemeMode::Light);
-        save_theme_preference(root, ThemeMode::Dark);
-        assert!(root.join("data/alt-state/panel-theme.json").is_file());
-        assert_eq!(load_theme_preference(root), ThemeMode::Dark);
-    }
 }

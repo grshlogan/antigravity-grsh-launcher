@@ -1,17 +1,17 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+use ag_settings::ui_prefs::UiPreferences;
 use antigravity_panel::{
     assets::PanelAssets,
     backend::{self, Action, Backend},
     elevation::InstanceLock,
-    panel::{
-        ActionDispatcher, ControlPanelView, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH,
-        MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
-    },
-    theme::{install_panel_theme, load_theme_preference},
+    onboarding_view::{InitializedPanel, OnboardingView},
+    panel::{ActionDispatcher, ControlPanelView},
+    theme::install_panel_theme,
+    ui_prefs_sync::{load_ui_preferences, theme_mode, window_sizes},
 };
 use gpui_kit::{
-    AppContext as _, Bounds, WindowBounds, WindowOptions, component::TitleBar, px, size,
+    App, AppContext as _, Bounds, Entity, Window, WindowBounds, WindowOptions, component::TitleBar,
 };
 use std::{
     path::{Path, PathBuf},
@@ -70,16 +70,17 @@ fn find_root(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
         .ok_or_else(|| "未找到项目目录，请将控制台放在 Antigravity 项目根目录。".into())
 }
 
-fn panel_window_options(cx: &gpui_kit::App, focus: bool) -> WindowOptions {
-    let bounds = Bounds::centered(
-        None,
-        size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
-        cx,
-    );
+fn panel_window_options(cx: &App, focus: bool, prefs: &UiPreferences) -> WindowOptions {
+    let display = cx.primary_display();
+    let screen = display
+        .as_ref()
+        .map(|display| display.visible_bounds().size);
+    let (initial_size, min_size) = window_sizes(prefs, screen);
+    let bounds = Bounds::centered(display.map(|display| display.id()), initial_size, cx);
     let mut options = TitleBar::window_options();
     options.focus = focus;
     options.window_bounds = Some(WindowBounds::Windowed(bounds));
-    options.window_min_size = Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT)));
+    options.window_min_size = Some(min_size);
     if let Some(titlebar) = options.titlebar.as_mut() {
         titlebar.title = Some("Antigravity · 隔离网络控制台".into());
     }
@@ -92,7 +93,7 @@ fn run_gui_with_startup_error(error_message: String) {
         .run(move |cx| {
             gpui_kit::init(cx);
             install_panel_theme(gpui_kit::component::ThemeMode::Dark, cx);
-            let options = panel_window_options(cx, true);
+            let options = panel_window_options(cx, true, &UiPreferences::default());
             let message = error_message.clone();
             let opening = gpui_kit::open_window(options, cx, move |window, cx| {
                 window.set_window_title("Antigravity · 隔离网络控制台");
@@ -108,69 +109,70 @@ fn run_gui_with_startup_error(error_message: String) {
         });
 }
 
-fn start_panel(root: PathBuf, focus: bool, mock_preview: bool) -> Result<(), String> {
-    // Hold panel.lock outside gpui_kit::application().run(...) so the OS file lock stays
-    // alive for the entire lifetime of the GUI process (fixing FnOnce closure drop bug),
-    // while sharing the handle with ControlPanelView for controlled release/re-acquire
-    // around on-demand UAC self-elevation.
-    let instance_lock = match InstanceLock::acquire(root.clone()) {
+fn create_workspace_panel(
+    workspace: InitializedPanel,
+    mock_preview: bool,
+    after_init: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<ControlPanelView> {
+    let InitializedPanel { root, lock, prefs } = workspace;
+    if mock_preview {
+        return cx.new(|cx| {
+            let mut panel = ControlPanelView::new_mock_preview(root, window, cx);
+            panel.set_instance_lock(lock);
+            panel
+        });
+    }
+    let (commands, events) = backend::spawn_worker(root.clone());
+    let shutdown = commands.clone();
+    let dispatcher: ActionDispatcher = Arc::new(move |action| {
+        commands
+            .send(action)
+            .map_err(|_| "后台任务已结束，请重新打开面板。".into())
+    });
+    cx.on_app_quit(move |_| {
+        let _ = shutdown.send(Action::Shutdown);
+        async {}
+    })
+    .detach();
+    cx.new(|cx| {
+        let mut panel = ControlPanelView::new(Some(root), dispatcher, Some(events), window, cx);
+        panel.set_instance_lock(lock);
+        panel.initialize_ui_preferences(prefs, !after_init, window, cx);
+        panel.start_background_tasks(window, cx);
+        panel
+    })
+}
+
+fn start_panel(root: PathBuf, focus: bool, mock_preview: bool) {
+    // The view holds the file lock through normal close and the existing elevation flow.
+    let lock = match InstanceLock::acquire(root.clone()) {
         Ok(lock) => lock,
-        Err(error) => {
-            run_gui_with_startup_error(error);
-            return Ok(());
-        }
+        Err(error) => return run_gui_with_startup_error(error),
     };
-    let lock_for_view = Arc::clone(&instance_lock);
-
-    let initial_theme = load_theme_preference(&root);
-    let worker_channels = if mock_preview {
-        None
+    // Read before opening the window so saved size/theme are applied on the first frame.
+    let prefs = if mock_preview {
+        UiPreferences::default()
     } else {
-        Some(backend::spawn_worker(root.clone()))
+        load_ui_preferences(&root)
     };
-    let shutdown_tx = worker_channels.as_ref().map(|(tx, _)| tx.clone());
-    let events = worker_channels.map(|(_, rx)| rx);
-    let dispatcher: ActionDispatcher = match shutdown_tx.clone() {
-        Some(commands) => Arc::new(move |action| {
-            commands
-                .send(action)
-                .map_err(|_| "后台任务已结束，请重新打开面板。".to_string())
-        }),
-        None => Arc::new(|_| Ok(())),
+    let workspace = InitializedPanel {
+        root,
+        lock: Arc::clone(&lock),
+        prefs,
     };
-
     gpui_kit::application()
         .with_assets(PanelAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            install_panel_theme(initial_theme, cx);
-            let options = panel_window_options(cx, focus);
-            let root_for_view = root.clone();
-            let dispatcher_for_view = dispatcher.clone();
+            install_panel_theme(theme_mode(&workspace.prefs), cx);
+            let options = panel_window_options(cx, focus, &workspace.prefs);
             let opening = gpui_kit::open_window(options, cx, move |window, cx| {
-                window.set_window_title("Antigravity · 隔离网络控制台");
-                let view = cx.new(|cx| {
-                    let mut panel = if mock_preview {
-                        ControlPanelView::new_mock_preview(root_for_view, window, cx)
-                    } else {
-                        ControlPanelView::new(
-                            Some(root_for_view),
-                            dispatcher_for_view,
-                            events,
-                            window,
-                            cx,
-                        )
-                    };
-                    panel.set_instance_lock(lock_for_view);
-                    if !mock_preview {
-                        panel.start_background_tasks(window, cx);
-                    }
-                    panel
-                });
-                let weak_for_close = view.downgrade();
-                window.on_window_should_close(cx, move |_window, cx| {
-                    weak_for_close
-                        .update(cx, |panel, cx| panel.handle_close_request(cx))
+                let view = create_workspace_panel(workspace, mock_preview, false, window, cx);
+                let weak = view.downgrade();
+                window.on_window_should_close(cx, move |_, cx| {
+                    weak.update(cx, |panel, cx| panel.handle_close_request(cx))
                         .unwrap_or(true)
                 });
                 view
@@ -182,18 +184,51 @@ fn start_panel(root: PathBuf, focus: bool, mock_preview: bool) -> Result<(), Str
                 }
             })
             .detach();
-            if let Some(shutdown_for_quit) = shutdown_tx.clone() {
-                cx.on_app_quit(move |_| {
-                    let _ = shutdown_for_quit.send(Action::Shutdown);
-                    async {}
-                })
-                .detach();
-            }
         });
+    drop(lock);
+}
 
-    // Keep the outer Arc alive until gpui_kit::application().run(...) exits.
-    drop(instance_lock);
-    Ok(())
+fn onboarding_target(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
+    let target = explicit
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        })
+        .or_else(|| std::env::current_dir().ok())
+        .ok_or("无法确定初始化的目标目录。")?;
+    // Preserve the lexical path; do not resolve links before the backend safety check.
+    std::path::absolute(target).map_err(|_| "无法确定初始化的目标目录。".into())
+}
+
+fn start_onboarding(target: PathBuf, focus: bool) {
+    gpui_kit::application()
+        .with_assets(PanelAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            install_panel_theme(gpui_kit::component::ThemeMode::Dark, cx);
+            let options = panel_window_options(cx, focus, &UiPreferences::default());
+            let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+                let view = cx.new(|_| {
+                    OnboardingView::new(target, |workspace, window, cx| {
+                        create_workspace_panel(workspace, false, true, window, cx)
+                    })
+                });
+                let weak = view.downgrade();
+                window.on_window_should_close(cx, move |_, cx| {
+                    weak.update(cx, |view, cx| view.handle_close_request(cx))
+                        .unwrap_or(true)
+                });
+                view
+            });
+            cx.spawn(async move |cx| {
+                if let Err(err) = opening.await {
+                    eprintln!("无法打开工作区初始化窗口：{err}");
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
+        });
 }
 
 enum CliOutcome {
@@ -317,8 +352,11 @@ fn execute() -> Result<CliOutcome, String> {
         rest: cmd_args,
     } = parsed;
     let Some(first) = cmd_args.first().map(String::as_str) else {
-        let root = find_root(explicit_root)?;
-        start_panel(root, !no_activate, mock_preview)?;
+        match find_root(explicit_root.clone()) {
+            Ok(root) => start_panel(root, !no_activate, mock_preview),
+            Err(error) if mock_preview => return Err(error),
+            Err(_) => start_onboarding(onboarding_target(explicit_root)?, !no_activate),
+        }
         return Ok(CliOutcome::Ok);
     };
 

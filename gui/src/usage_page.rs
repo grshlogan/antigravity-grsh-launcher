@@ -335,18 +335,16 @@ impl ControlPanelView {
     }
 
     pub fn reload_usage_dashboard(&mut self, force_refresh: bool, cx: &mut Context<Self>) {
-        if self.usage.loading {
+        if self.usage.loading || self.usage.snapshot_delete.is_submitting() {
             return;
         }
         self.usage.loading = true;
         cx.notify();
 
         let dispatcher = self.settings_dispatcher.clone();
-        let dashboard_payload = build_dashboard_query_payload(
-            &self.usage.filters,
-            &self.usage.speed_mode,
-            force_refresh,
-        );
+        let filters = self.usage.query_filters();
+        let speed_mode = self.usage.speed_mode.clone();
+        let dashboard_payload = build_dashboard_query_payload(&filters, &speed_mode, force_refresh);
 
         cx.spawn(async move |this, cx| {
             let (dash_res, ledger_res, settings_res) =
@@ -372,6 +370,13 @@ impl ControlPanelView {
             if let Some(this) = this.upgrade() {
                 this.update(cx, |panel, cx| {
                     panel.usage.loading = false;
+                    if panel.state.page == Page::Usage
+                        && (panel.usage.query_filters() != filters
+                            || panel.usage.speed_mode != speed_mode)
+                    {
+                        panel.reload_usage_dashboard(false, cx);
+                        return;
+                    }
 
                     // 1. Sync `usage.*` overlay & warning threshold config from GetSettings if present.
                     if let Ok(settings_val) = &settings_res
@@ -461,8 +466,16 @@ impl ControlPanelView {
                         match parse_dashboard_value(raw_data) {
                             Ok((dashboard, embedded_ledger)) => {
                                 panel.usage.dashboard = dashboard;
-                                if let Some(ledger) = explicit_ledger_ok.or(embedded_ledger) {
+                                let ledger = explicit_ledger_ok.or(embedded_ledger);
+                                let ledger_known = ledger.is_some();
+                                if let Some(ledger) = ledger {
                                     panel.usage.apply_refreshed_ledger(ledger);
+                                }
+                                if panel.reconcile_usage_preferences(ledger_known, cx)
+                                    && panel.state.page == Page::Usage
+                                {
+                                    panel.reload_usage_dashboard(false, cx);
+                                    return;
                                 }
                                 panel.usage.dashboard_loaded_at = Some(Instant::now());
                                 panel.usage.loaded = true;
@@ -615,8 +628,14 @@ impl ControlPanelView {
         turn: u32,
         cx: &mut Context<Self>,
     ) {
+        let range_changed = self.usage.active_range() != self.usage.sessions_range;
         self.usage.sub_view = UsageSubView::Sessions;
         self.usage.sessions_detail_tab = crate::usage_state::SessionDetailTab::Turns;
+        self.record_page_preference(cx);
+        self.queue_ui_preferences_save(cx);
+        if range_changed && !self.state.startup_error {
+            self.reload_usage_dashboard(false, cx);
+        }
         self.usage.highlighted_turn = Some(turn);
         self.usage.expanded_turns.insert(turn);
 
@@ -707,6 +726,7 @@ impl ControlPanelView {
     fn set_usage_speed_mode(&mut self, mode: &'static str, cx: &mut Context<Self>) {
         if self.usage.speed_mode != mode {
             self.usage.speed_mode = mode.to_string();
+            self.queue_ui_preferences_save(cx);
             self.usage.dashboard.speed_mode = mode.to_string();
             cx.notify();
             if !self.usage.loading && !self.state.startup_error {
@@ -716,8 +736,14 @@ impl ControlPanelView {
     }
 
     fn set_usage_range(&mut self, range: &'static str, cx: &mut Context<Self>) {
-        if self.usage.filters.range != range {
-            self.usage.filters.range = range.to_string();
+        let active = if self.usage.sub_view == UsageSubView::Sessions {
+            &mut self.usage.sessions_range
+        } else {
+            &mut self.usage.filters.range
+        };
+        if active != range {
+            *active = range.to_string();
+            self.queue_ui_preferences_save(cx);
             cx.notify();
             if !self.usage.loading && !self.state.startup_error {
                 self.reload_usage_dashboard(false, cx);
@@ -728,6 +754,7 @@ impl ControlPanelView {
     fn set_usage_account_filter(&mut self, account_id: String, cx: &mut Context<Self>) {
         if self.usage.filters.account_id != account_id {
             self.usage.filters.account_id = account_id;
+            self.queue_ui_preferences_save(cx);
             cx.notify();
             if !self.usage.loading && !self.state.startup_error {
                 self.reload_usage_dashboard(false, cx);
@@ -749,6 +776,7 @@ impl ControlPanelView {
         let next = options[(current_idx + 1) % options.len()].clone();
         if self.usage.filters.model != next {
             self.usage.filters.model = next;
+            self.queue_ui_preferences_save(cx);
             cx.notify();
             if !self.usage.loading && !self.state.startup_error {
                 self.reload_usage_dashboard(false, cx);
@@ -770,6 +798,7 @@ impl ControlPanelView {
         let next = options[(current_idx + 1) % options.len()].clone();
         if self.usage.filters.workspace != next {
             self.usage.filters.workspace = next;
+            self.queue_ui_preferences_save(cx);
             cx.notify();
             if !self.usage.loading && !self.state.startup_error {
                 self.reload_usage_dashboard(false, cx);
@@ -785,6 +814,7 @@ impl ControlPanelView {
         };
         if self.usage.filters.lifecycle_state != next {
             self.usage.filters.lifecycle_state = next.to_string();
+            self.queue_ui_preferences_save(cx);
             cx.notify();
             if !self.usage.loading && !self.state.startup_error {
                 self.reload_usage_dashboard(false, cx);
@@ -796,6 +826,7 @@ impl ControlPanelView {
         let next = tag.trim();
         if self.usage.filters.tag != next {
             self.usage.filters.tag = next.to_string();
+            self.queue_ui_preferences_save(cx);
             cx.notify();
             if !self.usage.loading && !self.state.startup_error {
                 self.reload_usage_dashboard(false, cx);
@@ -805,6 +836,7 @@ impl ControlPanelView {
 
     pub fn toggle_usage_include_excluded(&mut self, cx: &mut Context<Self>) {
         self.usage.filters.include_excluded = !self.usage.filters.include_excluded;
+        self.queue_ui_preferences_save(cx);
         cx.notify();
         if !self.usage.loading && !self.state.startup_error {
             self.reload_usage_dashboard(false, cx);
@@ -812,9 +844,17 @@ impl ControlPanelView {
     }
 
     fn reset_usage_filters(&mut self, cx: &mut Context<Self>) {
-        let defaults = UsageFilters::default();
-        if self.usage.filters != defaults {
+        let sessions = self.usage.sub_view == UsageSubView::Sessions;
+        let mut defaults = UsageFilters::default();
+        if sessions {
+            defaults.range.clone_from(&self.usage.filters.range);
+        }
+        if self.usage.filters != defaults || (sessions && self.usage.sessions_range != "all") {
             self.usage.filters = defaults;
+            if sessions {
+                self.usage.sessions_range = "all".into();
+            }
+            self.queue_ui_preferences_save(cx);
             cx.notify();
             if !self.usage.loading && !self.state.startup_error {
                 self.reload_usage_dashboard(false, cx);
@@ -898,7 +938,7 @@ impl ControlPanelView {
     ) -> impl IntoElement + use<> {
         let _ = window;
         let busy = self.usage.loading;
-        let current_range = self.usage.filters.range.as_str();
+        let current_range = self.usage.active_range();
         let current_acct = self.usage.filters.account_id.as_str();
         let current_lifecycle = if self.usage.filters.lifecycle_state.trim().is_empty() {
             "all"
@@ -907,7 +947,11 @@ impl ControlPanelView {
         };
         let current_tag = self.usage.filters.tag.trim();
         let include_excluded = self.usage.filters.include_excluded;
-        let has_non_default = self.usage.filters != UsageFilters::default();
+        let mut defaults = UsageFilters::default();
+        if self.usage.sub_view == UsageSubView::Sessions {
+            defaults.range = "all".into();
+        }
+        let has_non_default = self.usage.query_filters() != defaults;
 
         let model_label = if self.usage.filters.model.is_empty() {
             "模型: 全部".to_string()
@@ -1801,6 +1845,7 @@ impl ControlPanelView {
                                     cx.listener(|this, _, _, cx| {
                                         this.usage.overview_filters_open =
                                             !this.usage.overview_filters_open;
+                                        this.queue_ui_preferences_save(cx);
                                         cx.notify();
                                     }),
                                 )
@@ -1827,7 +1872,7 @@ impl ControlPanelView {
             }
             UsageSubView::Sessions => {
                 let filters_open = self.usage.sessions_filters_open;
-                let range_label = usage_range_display_label(&self.usage.filters.range);
+                let range_label = usage_range_display_label(&self.usage.sessions_range);
                 h_flex()
                     .w_full()
                     .flex_shrink_0()
@@ -1857,6 +1902,7 @@ impl ControlPanelView {
                                     cx.listener(|this, _, _, cx| {
                                         this.usage.sessions_filters_open =
                                             !this.usage.sessions_filters_open;
+                                        this.queue_ui_preferences_save(cx);
                                         cx.notify();
                                     }),
                                 )
@@ -1894,6 +1940,7 @@ impl ControlPanelView {
                                     cx.listener(|this, _, _, cx| {
                                         this.usage.sessions_filters_open =
                                             !this.usage.sessions_filters_open;
+                                        this.queue_ui_preferences_save(cx);
                                         cx.notify();
                                     }),
                                 )
@@ -2153,6 +2200,7 @@ impl ControlPanelView {
                                 cx.listener(|this, _, _, cx| {
                                     this.usage.overview_expand_context =
                                         !this.usage.overview_expand_context;
+                                    this.queue_ui_preferences_save(cx);
                                     cx.notify();
                                 }),
                             ))
@@ -2169,6 +2217,7 @@ impl ControlPanelView {
                                 cx.listener(|this, _, _, cx| {
                                     this.usage.overview_expand_cache =
                                         !this.usage.overview_expand_cache;
+                                    this.queue_ui_preferences_save(cx);
                                     cx.notify();
                                 }),
                             ))
@@ -2185,6 +2234,7 @@ impl ControlPanelView {
                                 cx.listener(|this, _, _, cx| {
                                     this.usage.overview_expand_models =
                                         !this.usage.overview_expand_models;
+                                    this.queue_ui_preferences_save(cx);
                                     cx.notify();
                                 }),
                             ))

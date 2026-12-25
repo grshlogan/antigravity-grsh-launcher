@@ -37,7 +37,7 @@ use gpui_kit::{
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
-pub const SCALAR_INPUT_KEYS: [&str; 44] = [
+pub const SCALAR_INPUT_KEYS: [&str; 45] = [
     "lifecycle.start_timeout_ms",
     "lifecycle.stop_timeout_ms",
     "lifecycle.retry_interval_ms",
@@ -57,6 +57,7 @@ pub const SCALAR_INPUT_KEYS: [&str; 44] = [
     "paths.state",
     "paths.logs",
     "portable.home_dir",
+    "portable.host_dir_links",
     "update.check_interval_hours",
     "update.proxy_url",
     "bootstrap.proxy_url",
@@ -3136,6 +3137,7 @@ impl ControlPanelView {
                         .focus_visible(|s| s.border_1().border_color(palette.accent))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.settings.lifecycle_expanded = !this.settings.lifecycle_expanded;
+                            this.queue_ui_preferences_save(cx);
                             cx.notify();
                         }))
                         .child(
@@ -3407,6 +3409,16 @@ impl ControlPanelView {
             })),
         ))
         .child(make_switch_row(
+            "switch-remember-last-page",
+            "记住上次使用的页面",
+            "下次打开控制面板时恢复当前页面；关闭此项后从总览开始。",
+            self.ui_prefs.remember_last_page,
+            palette,
+            Box::new(cx.listener(|this, checked: &bool, _, cx| {
+                this.set_remember_last_page(*checked, cx);
+            })),
+        ))
+        .child(make_switch_row(
             "switch-module-langpack",
             "界面汉化模块",
             "启动 Antigravity 时附加简体中文界面汉化宿主。",
@@ -3491,6 +3503,26 @@ impl ControlPanelView {
                     cx.notify();
                 }
             })),
+        ))
+        .child(make_switch_row(
+            "switch-portable-restore-shell-host-home",
+            "子终端使用宿主主目录",
+            "仅对子 PowerShell / Git Bash 生效，桌面应用保持隔离。保存后无需重启专属核心。",
+            self.settings.draft.portable_restore_shell_host_home,
+            palette,
+            Box::new(cx.listener(|this, checked: &bool, _, cx| {
+                if !this.settings.is_busy() && !this.settings.is_read_blocked() {
+                    this.settings.draft.portable_restore_shell_host_home = *checked;
+                    cx.notify();
+                }
+            })),
+        ))
+        .child(self.render_text_field(
+            "宿主目录联接白名单",
+            "portable.host_dir_links",
+            r#"JSON 数组，例如 [".dev-tools"]；[] 表示不联接。每项只能是一个目录名；禁止路径、受保护目录（.gemini、AppData、.ssh、桌面、文档、下载等）及设备名。联接允许工具直接访问对应宿主目录。"#,
+            palette,
+            cx,
         ))
         .child(make_switch_row(
             "switch-portable-cli-force-auth-code",
@@ -4133,6 +4165,7 @@ impl ControlPanelView {
                         .focus_visible(|s| s.border_1().border_color(palette.accent))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.settings.langpack_expanded = !this.settings.langpack_expanded;
+                            this.queue_ui_preferences_save(cx);
                             cx.notify();
                         }))
                         .child(
@@ -5533,6 +5566,9 @@ impl ControlPanelView {
                     )),
                     palette,
                 )
+                .when_some(crate::hotspot_diag_view::render_hotspot_diagnostics(
+                    "settings-hotspot-diagnostics", &self.state.status, palette,
+                ), |card, diagnostics| card.child(diagnostics))
                 .when_some(hotspot_err, |this, err| {
                     this.child(render_alert_box(
                         "hotspot-field-err",

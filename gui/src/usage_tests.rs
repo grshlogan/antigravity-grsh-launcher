@@ -755,6 +755,232 @@ fn open_headless_usage_panel_sized(
 }
 
 #[gpui_kit::test]
+fn b12_ui_preferences_hydrate_reconcile_and_debounce_partial_saves(cx: &mut TestAppContext) {
+    use crate::{model::UsageSubView, state::ProtocolFilter};
+    use ag_settings::ui_prefs::UiPreferences;
+    use gpui_kit::component::ActiveTheme as _;
+
+    let drain_ready = |cx: &TestAppContext| while cx.background_executor.tick() {};
+    let (dashboard, detail) = sample_mock_dashboard();
+    let (handle, view, _, calls) = open_headless_usage_panel(cx, move |action, _| match action {
+        "GetUsageDashboard" => Ok(json!({"ok": true, "data": dashboard})),
+        "GetUsageSession" => Ok(json!({"ok": true, "data": detail})),
+        "SaveUiPreferences" => Ok(json!({"ok": true, "data": {
+            "ui": UiPreferences::default(), "pending_restart": false,
+        }})),
+        _ => Ok(json!({"ok": true, "data": {}})),
+    });
+    let prefs = UiPreferences {
+        theme: "light".into(),
+        protocol_filter: "tcp".into(),
+        remember_last_page: true,
+        last_page: "connections".into(),
+        lifecycle_expanded: true,
+        langpack_expanded: true,
+        usage_range: "30d".into(),
+        usage_account_id: "missing-account".into(),
+        usage_model: "missing-model".into(),
+        usage_workspace: "missing-workspace".into(),
+        usage_tag: "missing-tag".into(),
+        context_chart_cap_tokens: 1_000_000,
+        ..Default::default()
+    };
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |panel, cx| {
+            panel.initialize_ui_preferences(prefs, true, window, cx)
+        });
+        assert_eq!(cx.theme().mode, ThemeMode::Light);
+        let panel = view.read(cx);
+        assert_eq!(panel.state.page, Page::Connections);
+        assert_eq!(panel.state.protocol_filter, ProtocolFilter::Tcp);
+        assert!(panel.settings.lifecycle_expanded && panel.settings.langpack_expanded);
+        assert_eq!(panel.usage.context_chart_cap_tokens, 1_000_000);
+        assert_eq!(panel.usage.sessions_range, "all");
+        view.update(cx, |panel, cx| {
+            panel.settings.draft.portable_host_dir_links = r#"[".draft-only"]"#.into();
+            panel.usage.filters.search = "transient search".into();
+            panel.select_usage_view(UsageSubView::Sessions, window, cx);
+        });
+    })
+    .unwrap();
+    drain_ready(cx);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .find("usage-sessions-range-badge")
+                .label()
+                .is_some_and(|text| text.contains("全部"))
+        );
+        let filters = &view.read(cx).usage.filters;
+        assert_eq!(filters.range, "30d");
+        assert_eq!(filters.search, "transient search");
+        assert!(
+            filters.account_id.is_empty()
+                && filters.model.is_empty()
+                && filters.workspace.is_empty()
+                && filters.tag.is_empty()
+        );
+    })
+    .unwrap();
+    cx.background_executor
+        .advance_clock(Duration::from_millis(200));
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |panel, cx| {
+            panel.select_usage_view(UsageSubView::Overview, window, cx);
+            panel.usage.overview_filters_open = true;
+            panel.queue_ui_preferences_save(cx);
+        });
+    })
+    .unwrap();
+    drain_ready(cx);
+    cx.background_executor
+        .advance_clock(Duration::from_millis(399));
+    drain_ready(cx);
+    assert!(
+        !calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(action, _)| action == "SaveUiPreferences")
+    );
+    cx.background_executor
+        .advance_clock(Duration::from_millis(1));
+    drain_ready(cx);
+
+    cx.update(|cx| {
+        let panel = view.read(cx);
+        assert_eq!(
+            panel.settings.draft.portable_host_dir_links,
+            r#"[".draft-only"]"#
+        );
+        assert_eq!(panel.usage.sessions_range, "all");
+        assert!(!panel.settings.pending_restart);
+        assert_eq!(cx.theme().mode, ThemeMode::Light);
+    });
+    let calls = calls.lock().unwrap();
+    let queries: Vec<_> = calls
+        .iter()
+        .filter(|(name, _)| name == "GetUsageDashboard")
+        .map(|(_, payload)| payload)
+        .collect();
+    assert_eq!(
+        queries
+            .iter()
+            .map(|p| p["range"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["all", "all", "30d"]
+    );
+    let patches: Vec<_> = calls
+        .iter()
+        .filter(|(name, _)| name == "SaveUiPreferences")
+        .map(|(_, payload)| payload)
+        .collect();
+    assert_eq!(
+        patches,
+        [&json!({
+            "last_page": "usage_overview", "overview_filters_open": true,
+            "usage_account_id": "", "usage_model": "", "usage_workspace": "", "usage_tag": "",
+        })]
+    );
+}
+
+#[gpui_kit::test]
+fn b12_snapshot_delete_cancel_error_then_enriched_ledger_success(cx: &mut TestAppContext) {
+    use crate::model::UsageSubView;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (mut dashboard, _) = sample_mock_dashboard();
+    let mut ledger = dashboard.ledger.take().unwrap();
+    ledger.quota_snapshots.truncate(2);
+    ledger.solo_windows.clear();
+    ledger.auto_probe_status = None;
+    let id = ledger.quota_snapshots[0].id.clone();
+    let deleted_id = id.clone();
+    let survivor = ledger.quota_snapshots[1].id.clone();
+    let mut remaining = ledger.clone();
+    remaining.quota_snapshots.remove(0);
+    remaining.solo_claimed_snapshot_ids.clear();
+    let attempts = AtomicUsize::new(0);
+    let (handle, view, _, calls) =
+        open_headless_usage_panel_sized(cx, 1180., 1900., move |action, payload| {
+            assert_eq!(action, "DeleteUsageQuotaSnapshot");
+            assert_eq!(payload, json!({"id": deleted_id}));
+            if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                Ok(json!({"ok": false, "error": {"code": "USAGE_SNAPSHOT_NOT_FOUND"}}))
+            } else {
+                Ok(json!({"ok": true, "data": {"deleted_id": deleted_id, "ledger": remaining}}))
+            }
+        });
+    let delete = gpui_kit::SharedString::from(format!("btn-usage-delete-snapshot-{id}"));
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |panel, cx| {
+            panel.state.page = Page::Usage;
+            panel.usage.sub_view = UsageSubView::Accounts;
+            panel.usage.loaded = true;
+            panel.usage.accounts_expand_snapshots = true;
+            panel.usage.dashboard = dashboard;
+            panel.usage.apply_refreshed_ledger(ledger);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert_eq!(window.find(delete.clone()).role(), Some(Role::Button));
+        window.click(delete.clone(), cx);
+        window.render_frame(cx);
+        window.click("btn-usage-cancel-snapshot-delete", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("btn-usage-confirm-snapshot-delete")
+                .is_none()
+        );
+        assert!(calls.lock().unwrap().is_empty());
+        window.click(delete.clone(), cx);
+        window.render_frame(cx);
+        window.click("btn-usage-confirm-snapshot-delete", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let error = window.find("usage-snapshot-delete-error");
+        assert_eq!(error.role(), Some(Role::Alert));
+        assert!(error.label().is_some_and(|text| text.contains("已不存在")));
+        assert_eq!(view.read(cx).usage.ledger.quota_snapshots.len(), 2);
+        window.click("btn-usage-confirm-snapshot-delete", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(delete).is_none());
+        assert_eq!(
+            window.find("usage-snapshot-delete-success").role(),
+            Some(Role::Status)
+        );
+        let usage = &view.read(cx).usage;
+        assert_eq!(usage.ledger.quota_snapshots.len(), 1);
+        assert_eq!(usage.ledger.quota_snapshots[0].id, survivor);
+        assert!(usage.ledger.solo_claimed_snapshot_ids.is_empty());
+        assert_eq!(
+            usage
+                .dashboard
+                .ledger
+                .as_ref()
+                .unwrap()
+                .quota_snapshots
+                .len(),
+            1
+        );
+    })
+    .unwrap();
+    assert_eq!(calls.lock().unwrap().len(), 2);
+}
+
+#[gpui_kit::test]
 fn headless_hotspot_gateway_unready_renders_warning_and_dispatches_reset_or_elevation(
     cx: &mut TestAppContext,
 ) {
@@ -1309,12 +1535,17 @@ fn headless_usage_v11_sessions_rollup_cascade_timeline_curves_segment_batch_and_
     .unwrap();
     cx.run_until_parked();
 
-    // Switch to Sessions tab and inspect rollup line, tri-axis curves, timeline, annotation, & UUID copy.
+    // Sessions starts a query for its independent range; wait before editing attribution.
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.click("nav-usage-sessions", cx);
-        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
 
+    // Inspect rollup line, tri-axis curves, timeline, annotation, & UUID copy.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
         let rollup = window.find("usage-session-rollup-bar");
         let rollup_aria = rollup.label().unwrap_or_default().to_string();
         assert!(
@@ -1380,7 +1611,7 @@ fn headless_usage_v11_sessions_rollup_cascade_timeline_curves_segment_batch_and_
     .unwrap();
     cx.run_until_parked();
 
-    // Switch to Annotation tab -> save with default cascade_subagents = true and exclude_from_totals on
+    // Switch to Annotation tab -> save with default cascade_subagents = false and exclude_from_totals on
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.click("usage-session-tab-annotation", cx);
@@ -1391,7 +1622,7 @@ fn headless_usage_v11_sessions_rollup_cascade_timeline_curves_segment_batch_and_
                 .try_find("chk-usage-annotation-cascade-subagents")
                 .is_some()
         );
-        assert!(view.read(cx).usage.annotation_cascade_subagents);
+        assert!(!view.read(cx).usage.annotation_cascade_subagents);
         window.click("btn-usage-ann-exclude", cx);
         window.render_frame(cx);
         window.click("btn-usage-save-annotation", cx);
@@ -1399,12 +1630,12 @@ fn headless_usage_v11_sessions_rollup_cascade_timeline_curves_segment_batch_and_
     .unwrap();
     cx.run_until_parked();
 
-    // Uncheck annotation cascade_subagents and save again -> cascade_subagents: false
+    // Check annotation cascade_subagents and save again -> cascade_subagents: true
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.click("chk-usage-annotation-cascade-subagents", cx);
         window.render_frame(cx);
-        assert!(!view.read(cx).usage.annotation_cascade_subagents);
+        assert!(view.read(cx).usage.annotation_cascade_subagents);
         window.click("btn-usage-save-annotation", cx);
     })
     .unwrap();
@@ -1461,16 +1692,16 @@ fn headless_usage_v11_sessions_rollup_cascade_timeline_curves_segment_batch_and_
         recorded.iter().any(|(name, p)| {
             name == "SaveUsageSessionAnnotation"
                 && p.get("exclude_from_totals").and_then(Value::as_bool) == Some(true)
-                && p.get("cascade_subagents").and_then(Value::as_bool) == Some(true)
+                && p.get("cascade_subagents").and_then(Value::as_bool) == Some(false)
         }),
-        "annotation save with default checkbox must pass cascade_subagents: true"
+        "annotation save with default checkbox must pass cascade_subagents: false"
     );
     assert!(
         recorded.iter().any(|(name, p)| {
             name == "SaveUsageSessionAnnotation"
-                && p.get("cascade_subagents").and_then(Value::as_bool) == Some(false)
+                && p.get("cascade_subagents").and_then(Value::as_bool) == Some(true)
         }),
-        "annotation save after unchecking must pass cascade_subagents: false"
+        "annotation save after checking must pass cascade_subagents: true"
     );
     assert!(
         recorded.iter().any(|(name, p)| {
@@ -3342,7 +3573,7 @@ fn b09_sessions_range_badge_and_550k_context_ceiling_ui(cx: &mut TestAppContext)
         );
         let badge = window.find("usage-sessions-range-badge");
         assert!(
-            badge.label().is_some_and(|l| l.contains("近 7 天")),
+            badge.label().is_some_and(|l| l.contains("全部")),
             "collapsed Sessions header must show active range badge, got: {:?}",
             badge.label()
         );
