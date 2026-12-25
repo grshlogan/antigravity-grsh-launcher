@@ -91,6 +91,7 @@ pub fn load(root: &Path) -> Result<ResolvedSettings> {
     })?;
     let mut settings = parse(&text)?;
     legacy_proxy_settings(root, &text, &mut settings)?;
+    crate::ui_prefs::apply_legacy_panel_theme(root, &text, &mut settings);
     let settings = settings.resolved(root)?;
     Ok(ResolvedSettings {
         settings,
@@ -178,6 +179,7 @@ pub fn editing_document(root: &Path, key: &str, value: &Value) -> Result<String>
             "usage",
             "update",
             "bootstrap",
+            "ui",
             "routes",
         ]
         .contains(&parts[0])

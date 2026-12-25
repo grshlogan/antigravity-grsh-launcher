@@ -39,7 +39,7 @@ pub struct ControlResponse {
     pub error: Option<ConfigError>,
     pub status: Option<Value>,
 }
-pub const ACTIONS: [&str; 65] = [
+pub const ACTIONS: [&str; 67] = [
     "Status",
     "StartApp",
     "StopApp",
@@ -105,6 +105,8 @@ pub const ACTIONS: [&str; 65] = [
     "VerifyRuntimeComponents",
     "GetCliIntegration",
     "DeleteUsageQuotaSnapshot",
+    "SaveUiPreferences",
+    "InitializeWorkspace",
 ];
 
 #[cfg(windows)]
@@ -146,6 +148,8 @@ fn is_lightweight_action(action: &str) -> bool {
             | "RunAutoUsageQuotaProbe"
             | "DeleteUsageQuotaSnapshot"
             | "DismissUpdateVersion"
+            | "SaveUiPreferences"
+            | "InitializeWorkspace"
     )
 }
 
@@ -181,6 +185,20 @@ fn execute_native(root: &Path, action: &str, payload: Value) -> ControlResponse 
                 "action",
                 "不支持的控制动作。",
             ));
+        }
+        if action == "InitializeWorkspace" {
+            let opts: crate::workspace_init::InitWorkspaceOptions =
+                serde_json::from_value(payload).unwrap_or_default();
+            let report = crate::workspace_init::initialize_workspace(root, opts)?;
+            return Ok(ControlResponse {
+                ok: true,
+                message: "工作区已初始化并校验内嵌运行脚本。".into(),
+                data: Some(serde_json::to_value(report).map_err(|_| {
+                    ConfigError::new("CONTROL_SERIALIZE", "report", "无法序列化初始化结果。")
+                })?),
+                error: None,
+                status: None,
+            });
         }
         let readonly = [
             "Status",
@@ -943,6 +961,17 @@ fn dispatch(
             context.set_route(&p.first_hop, &p.second_hop)?;
             "路线已保存；没有自动更换出口。"
         }
+        "SaveUiPreferences" => {
+            let patch = crate::ui_prefs::parse_ui_preferences_patch(request)?;
+            let (ui, revision) = crate::ui_prefs::save_ui_preferences(&context.root, patch)?;
+            context.effective.ui = ui.clone();
+            data = Some(json!({
+                "ui": ui,
+                "revision": revision,
+                "pending_restart": context.pending_restart,
+            }));
+            "界面偏好已原子保存。"
+        }
         "UpdateSettings" => {
             let p: Update = payload(request)?;
             context.assert_settings(true)?;
@@ -956,6 +985,40 @@ fn dispatch(
             if let Ok(loaded) = crate::load(&context.root) {
                 context.effective.modules = loaded.settings.modules;
                 context.effective.usage = loaded.settings.usage;
+                context.effective.ui = loaded.settings.ui;
+                context.effective.portable.restore_shell_host_home =
+                    loaded.settings.portable.restore_shell_host_home;
+                context.effective.portable.host_dir_links = loaded.settings.portable.host_dir_links;
+                if p.key.starts_with("portable.")
+                    && context.effective.portable.enabled
+                    && let Ok(Some(home)) = context.portable_home_dir()
+                    && home.is_dir()
+                {
+                    let sync_shell = crate::portable_shell::sync_shell_host_home_profiles(
+                        Some(&context.root),
+                        &home,
+                        context.effective.portable.restore_shell_host_home,
+                    );
+                    context.warn_on_error("PORTABLE_SHELL_SYNC_FAILED", sync_shell);
+                    match crate::portable_shell::sync_host_dir_links(
+                        Some(&context.root),
+                        &home,
+                        &context.effective.portable.host_dir_links,
+                        None,
+                    ) {
+                        Ok(warns) => {
+                            for w in warns {
+                                context.warnings.push(json!({
+                                    "code": "PORTABLE_LINK_SKIPPED",
+                                    "message": w,
+                                }));
+                            }
+                        }
+                        Err(err) => {
+                            context.warn_on_error("PORTABLE_LINK_SYNC_FAILED", Err(err));
+                        }
+                    }
+                }
                 let sync = context.sync_langpack_runtime_if_present();
                 context.warn_on_error("LANGPACK_SYNC_FAILED", sync);
             }

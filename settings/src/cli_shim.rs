@@ -15,6 +15,7 @@ pub const CLI_OAUTH_TOKEN_LEGACY_REL: &str = ".gemini/antigravity-oauth-token-un
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ShimArgs {
     pub help: bool,
+    pub init: bool,
     pub check: bool,
     pub no_server: bool,
     pub auto_start_proxy: bool,
@@ -42,7 +43,7 @@ pub fn ignore_console_ctrl_signals() -> bool {
 }
 
 pub fn shim_usage() -> &'static str {
-    "Usage: ag-cli.exe [--ag-help] [--ag-root <dir>] [--ag-home <dir>] [--ag-no-server] [--ag-auto-start-proxy] [--ag-allow-browser] [--ag-check] [--] [agy args...]\n\
+    "Usage: ag-cli.exe [--ag-help] [--init | --ag-init] [--ag-root <dir>] [--ag-home <dir>] [--ag-no-server] [--ag-auto-start-proxy] [--ag-allow-browser] [--ag-check] [--] [agy args...]\n\
      Wrapper flags are parsed only before '--' or the first non-'--ag-*' argument.\n\
      All remaining arguments are forwarded verbatim to runtime/cli/agy.exe."
 }
@@ -57,6 +58,10 @@ pub fn parse_shim_args<I: IntoIterator<Item = String>>(
             parsed.forward_args.extend(iter);
             break;
         }
+        if arg == "--init" {
+            parsed.init = true;
+            continue;
+        }
         if !arg.starts_with("--ag-") {
             parsed.forward_args.push(arg);
             parsed.forward_args.extend(iter);
@@ -64,6 +69,7 @@ pub fn parse_shim_args<I: IntoIterator<Item = String>>(
         }
         match arg.as_str() {
             "--ag-help" => parsed.help = true,
+            "--ag-init" => parsed.init = true,
             "--ag-check" => parsed.check = true,
             "--ag-no-server" => parsed.no_server = true,
             "--ag-auto-start-proxy" => parsed.auto_start_proxy = true,
@@ -317,66 +323,7 @@ fn ensure_portable_dir_tree(root: Option<&Path>, home: &Path) -> Result<()> {
 }
 
 pub fn build_portable_env_vars(home: &Path, settings: &Settings) -> Vec<(String, String)> {
-    let home_str = home.to_string_lossy().into_owned();
-    let appdata = home
-        .join("AppData")
-        .join("Roaming")
-        .to_string_lossy()
-        .into_owned();
-    let localappdata = home
-        .join("AppData")
-        .join("Local")
-        .to_string_lossy()
-        .into_owned();
-    let desktop_host_dir = home
-        .join(".agy-desktop-host")
-        .to_string_lossy()
-        .into_owned();
-    let mut vars = vec![
-        ("USERPROFILE".into(), home_str.clone()),
-        ("HOME".into(), home_str),
-        ("APPDATA".into(), appdata),
-        ("LOCALAPPDATA".into(), localappdata),
-        ("AGY_DESKTOP_HOST_DIR".into(), desktop_host_dir),
-    ];
-    if settings.portable.force_file_token_storage {
-        vars.push(("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "true".into()));
-    }
-    let host_profile = std::env::var_os("USERPROFILE")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    if settings.portable.preserve_dev_toolchains {
-        if let Some(cargo) = std::env::var_os("CARGO_HOME").filter(|v| !v.is_empty()) {
-            vars.push(("CARGO_HOME".into(), cargo.to_string_lossy().into_owned()));
-        } else if let Some(ref hp) = host_profile {
-            vars.push((
-                "CARGO_HOME".into(),
-                hp.join(".cargo").to_string_lossy().into_owned(),
-            ));
-        }
-        if let Some(rustup) = std::env::var_os("RUSTUP_HOME").filter(|v| !v.is_empty()) {
-            vars.push(("RUSTUP_HOME".into(), rustup.to_string_lossy().into_owned()));
-        } else if let Some(ref hp) = host_profile {
-            vars.push((
-                "RUSTUP_HOME".into(),
-                hp.join(".rustup").to_string_lossy().into_owned(),
-            ));
-        }
-    }
-    if settings.portable.inherit_git_config {
-        if let Some(cfg) = std::env::var_os("GIT_CONFIG_GLOBAL").filter(|v| !v.is_empty()) {
-            vars.push((
-                "GIT_CONFIG_GLOBAL".into(),
-                cfg.to_string_lossy().into_owned(),
-            ));
-        } else if let Some(ref hp) = host_profile {
-            vars.push((
-                "GIT_CONFIG_GLOBAL".into(),
-                hp.join(".gitconfig").to_string_lossy().into_owned(),
-            ));
-        }
-    }
-    vars
+    crate::portable_shell::build_portable_env_vars(home, settings)
 }
 
 pub fn build_proxy_env_vars(app_port: u16) -> Vec<(String, String)> {
@@ -645,11 +592,33 @@ pub fn prepare_cli_launch_with_options(
     let mut env_vars = build_proxy_env_vars(app_port);
     let portable_home = if let Some(home_abs) = explicit_home_abs {
         ensure_portable_dir_tree(None, &home_abs)?;
+        crate::portable_shell::sync_shell_host_home_profiles(
+            None,
+            &home_abs,
+            settings.portable.restore_shell_host_home,
+        )?;
+        let _ = crate::portable_shell::sync_host_dir_links(
+            None,
+            &home_abs,
+            &settings.portable.host_dir_links,
+            None,
+        )?;
         env_vars.extend(build_portable_env_vars(&home_abs, &settings));
         Some(home_abs)
     } else if settings.portable.enabled {
         let home_abs = owned_path(&root_abs, &settings.portable.home_dir)?;
         ensure_portable_dir_tree(Some(&root_abs), &home_abs)?;
+        crate::portable_shell::sync_shell_host_home_profiles(
+            Some(&root_abs),
+            &home_abs,
+            settings.portable.restore_shell_host_home,
+        )?;
+        let _ = crate::portable_shell::sync_host_dir_links(
+            Some(&root_abs),
+            &home_abs,
+            &settings.portable.host_dir_links,
+            None,
+        )?;
         env_vars.extend(build_portable_env_vars(&home_abs, &settings));
         Some(home_abs)
     } else {
