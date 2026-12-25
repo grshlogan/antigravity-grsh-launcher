@@ -58,10 +58,6 @@ static SOLO_WINDOW_SEQ: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 struct QuotaCanaryCache {
     agy_sha256: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    agy_size: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    agy_mtime_ms: Option<u64>,
     core_pid: u32,
     #[serde(default)]
     core_creation_ticks: u64,
@@ -69,16 +65,24 @@ struct QuotaCanaryCache {
     verified_at_ms: u64,
 }
 
-fn file_size_and_mtime_ms(path: &Path) -> Option<(u64, u64)> {
-    let meta = fs::metadata(path).ok()?;
-    let size = meta.len();
-    let mtime_ms = meta
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_millis() as u64;
-    Some((size, mtime_ms))
+/// ADR-009 canary cache key: `(core_pid, core_creation_ticks, app_port, agy.exe SHA-256)` with a
+/// `<= 6h` TTL. `(size, mtime)` is never trusted as a substitute for the SHA-256 content identity,
+/// and any change to the executable forces a fresh canary run instead of a cache hit.
+fn canary_cache_matches(
+    cache: &QuotaCanaryCache,
+    agy_sha256: &str,
+    core_pid: u32,
+    core_creation_ticks: u64,
+    app_port: u16,
+    now_ms: u64,
+) -> bool {
+    cache.agy_sha256 == agy_sha256
+        && cache.core_pid == core_pid
+        && cache.core_creation_ticks != 0
+        && cache.core_creation_ticks == core_creation_ticks
+        && cache.app_port == app_port
+        && now_ms >= cache.verified_at_ms
+        && now_ms.saturating_sub(cache.verified_at_ms) <= QUOTA_CANARY_CACHE_TTL_MS
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1167,6 +1171,13 @@ impl Context {
         {
             return None;
         }
+        Self::load_canary_cache_at(state_dir)
+    }
+
+    /// Reads and validates the canary cache JSON without needing a `Context`. The caller keeps
+    /// the root-bound guards (`reject_reparse`, `owned_path`) in `load_canary_cache`.
+    fn load_canary_cache_at(state_dir: &Path) -> Option<QuotaCanaryCache> {
+        let path = state_dir.join(QUOTA_CANARY_CACHE_FILENAME);
         let mut file = fs::File::open(&path).ok()?;
         let mut bytes = Vec::new();
         use std::io::Read;
@@ -3183,36 +3194,39 @@ impl Context {
         let state_dir = self.usage_state_dir()?;
         let app_port = self.effective.proxy.app_port;
         let now_before_canary = io::now_ms();
-        let current_meta = file_size_and_mtime_ms(agy_exe);
-        let mut agy_sha256: Option<String> = None;
-        let canary_cached_ok = !force_canary
+        // Cheap gates first: the core identity, port and the `<= 6h` TTL can all reject a stale
+        // entry before paying for the SHA-256 read. A cache hit then always re-verifies the
+        // executable's content hash; `(size, mtime)` is never accepted as identity (ADR-009).
+        let cheap_gates_ok = !force_canary
             && self.load_canary_cache(&state_dir).is_some_and(|cache| {
-                let meta_valid = cache.core_pid == core_pid
+                cache.core_pid == core_pid
                     && cache.core_creation_ticks != 0
                     && cache.core_creation_ticks == core_creation_ticks
                     && cache.app_port == app_port
                     && now_before_canary >= cache.verified_at_ms
                     && now_before_canary.saturating_sub(cache.verified_at_ms)
-                        <= QUOTA_CANARY_CACHE_TTL_MS;
-                if !meta_valid {
-                    return false;
-                }
-                if let (Some((size, mtime_ms)), Some(c_size), Some(c_mtime)) =
-                    (current_meta, cache.agy_size, cache.agy_mtime_ms)
-                    && size == c_size
-                    && mtime_ms == c_mtime
-                {
-                    return true;
-                }
-                match crate::hash_file(agy_exe) {
-                    Ok(hash) => {
-                        let matched = cache.agy_sha256 == hash;
-                        agy_sha256 = Some(hash);
-                        matched
-                    }
-                    Err(_) => false,
-                }
+                        <= QUOTA_CANARY_CACHE_TTL_MS
             });
+        let mut agy_sha256: Option<String> = None;
+        let canary_cached_ok = cheap_gates_ok
+            && match crate::hash_file(agy_exe) {
+                Ok(hash) => {
+                    let matched = self.load_canary_cache(&state_dir).is_some_and(|cache| {
+                        canary_cache_matches(
+                            &cache,
+                            &hash,
+                            core_pid,
+                            core_creation_ticks,
+                            app_port,
+                            now_before_canary,
+                        )
+                    });
+                    agy_sha256 = Some(hash);
+                    matched
+                }
+                // An unreadable or missing executable fails closed: no cache hit, canary re-runs.
+                Err(_) => false,
+            };
 
         let portable_env_owned = if self.effective.portable.enabled {
             self.ensure_portable_dirs()?;
@@ -3338,21 +3352,15 @@ impl Context {
                     "未能证明 CLI 严格经受控回环代理且失败关闭；已拒绝直连风险。",
                 ));
             }
+            // The canary result is cached solely under the verified SHA-256 content identity.
             let verified_sha256 = match agy_sha256 {
                 Some(h) => h,
                 None => crate::hash_file(agy_exe)?,
             };
-            let (agy_size, agy_mtime_ms) =
-                match current_meta.or_else(|| file_size_and_mtime_ms(agy_exe)) {
-                    Some((s, m)) => (Some(s), Some(m)),
-                    None => (None, None),
-                };
             self.save_canary_cache(
                 &state_dir,
                 &QuotaCanaryCache {
                     agy_sha256: verified_sha256,
-                    agy_size,
-                    agy_mtime_ms,
                     core_pid,
                     core_creation_ticks,
                     app_port,
@@ -3481,6 +3489,43 @@ impl Context {
         save_ledger_file(&self.root, &ledger_path, &mut ledger)?;
         drop(_ledger_lock);
         Ok(json!(self.build_ledger(&ledger)))
+    }
+}
+
+/// Test bridge that mirrors `probe_quota_cli_exec`'s canary cache gate against a literal state
+/// directory: cheap gates (core identity, port, `<= 6h` TTL) reject stale entries before any
+/// SHA-256 read, and a hit is only reported on an exact content identity match.
+#[cfg(test)]
+pub(super) fn canary_cache_hit_for_test(
+    state_dir: &Path,
+    agy_exe: &Path,
+    core_pid: u32,
+    core_creation_ticks: u64,
+    app_port: u16,
+    now_ms: u64,
+) -> bool {
+    let Some(cache) = Context::load_canary_cache_at(state_dir) else {
+        return false;
+    };
+    let cheap_gates_ok = cache.core_pid == core_pid
+        && cache.core_creation_ticks != 0
+        && cache.core_creation_ticks == core_creation_ticks
+        && cache.app_port == app_port
+        && now_ms >= cache.verified_at_ms
+        && now_ms.saturating_sub(cache.verified_at_ms) <= QUOTA_CANARY_CACHE_TTL_MS;
+    if !cheap_gates_ok {
+        return false;
+    }
+    match crate::hash_file(agy_exe) {
+        Ok(hash) => canary_cache_matches(
+            &cache,
+            &hash,
+            core_pid,
+            core_creation_ticks,
+            app_port,
+            now_ms,
+        ),
+        Err(_) => false,
     }
 }
 

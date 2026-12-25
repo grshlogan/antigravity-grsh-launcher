@@ -22,6 +22,13 @@ import {
   resetOverlayFastCache,
 } from '../index.mjs';
 import { getPoolDebugStats } from '../overlay_fast.mjs';
+import {
+  getCachedTtlProfile,
+  getPoolDebugStats as getOverlayFastDebugStats,
+  getPrevStatsSig,
+  storeCachedOverlaySnapshot,
+  tryGetIdleOverlaySnapshot,
+} from '../overlay_fast.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..', '..', '..');
@@ -655,4 +662,84 @@ test('overlay.js throttles MutationObserver, skips layout while dragged, pauses 
 
   win.__AG_USAGE_OVERLAY__.teardown();
   assert.equal(docListeners.get('visibilitychange')?.length || 0, 0);
+});
+
+test('resetOverlayFastCache clears every session snapshot and the TTL entry only for the exact normalized directory', () => {
+  const tmp = createFixtureDir('ag-b10-reset-');
+  const dirA = path.join(tmp, 'state');
+  const dirB = path.join(tmp, 'state-b');
+  const dirAPrefix = path.join(tmp, 'state-b', 'nested');
+  const dirC = path.join(tmp, 'state-other');
+  for (const dir of [dirA, dirB, dirAPrefix, dirC]) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  const nowMs = 1_700_002_000_000;
+  const signatureOf = (tag) => ({
+    fullHash: `full-${tag}`,
+    dataHash: `data-${tag}`,
+    indexSig: '0:0|0:0',
+    statsSig: `stats-${tag}`,
+  });
+  const entryOf = (tag) => ({
+    snapshot: { updated_at_ms: nowMs, capsule: { ttl_remaining_sec: null }, popover: { context: null } },
+    lastStepTsMs: nowMs - 5_000,
+    effectiveTtlMs: 300_000,
+    tag,
+  });
+  const seedDirectory = (dir, tag, sessionIds) => {
+    for (const sessionId of sessionIds) {
+      storeCachedOverlaySnapshot(dir, sessionId, signatureOf(`${tag}:${sessionId}`), entryOf(`${tag}:${sessionId}`), true);
+    }
+  };
+
+  try {
+    // Two sibling directories, each with an empty-ID snapshot plus two session snapshots.
+    seedDirectory(dirA, 'a', ['', '11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222']);
+    seedDirectory(dirB, 'b', ['', '33333333-3333-4333-8333-333333333333']);
+    // `dirB` prefixed with `dirA` and an unrelated directory form the prefix-collision guards.
+    seedDirectory(dirAPrefix, 'ap', ['']);
+    seedDirectory(dirC, 'c', ['']);
+    assert.equal(getOverlayFastDebugStats().cachedOverlays, 7);
+
+    resetOverlayFastCache(dirA);
+
+    // Every snapshot key for `dirA` (including the empty session ID) is gone.
+    for (const sessionId of ['', '11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222']) {
+      assert.equal(tryGetIdleOverlaySnapshot(dirA, signatureOf(`a:${sessionId}`), sessionId, nowMs, false), null);
+      assert.equal(getPrevStatsSig(dirA, sessionId), '');
+    }
+    // Other directories - including ones whose path merely starts with `dirA`, and one that
+    // shares the `state` / `state-b` textual prefix - are untouched.
+    assert.ok(tryGetIdleOverlaySnapshot(dirB, signatureOf('b:'), '', nowMs, false));
+    assert.equal(getPrevStatsSig(dirB, ''), 'stats-b:');
+    assert.ok(tryGetIdleOverlaySnapshot(dirB, signatureOf('b:33333333-3333-4333-8333-333333333333'), '33333333-3333-4333-8333-333333333333', nowMs, false));
+    assert.ok(tryGetIdleOverlaySnapshot(dirAPrefix, signatureOf('ap:'), '', nowMs, false));
+    assert.ok(tryGetIdleOverlaySnapshot(dirC, signatureOf('c:'), '', nowMs, false));
+    assert.equal(getOverlayFastDebugStats().cachedOverlays, 4);
+
+    // Resetting a sibling directory clears only its own entries.
+    resetOverlayFastCache(dirB);
+    assert.equal(getOverlayFastDebugStats().cachedOverlays, 2);
+    assert.ok(tryGetIdleOverlaySnapshot(dirAPrefix, signatureOf('ap:'), '', nowMs, false));
+    assert.ok(tryGetIdleOverlaySnapshot(dirC, signatureOf('c:'), '', nowMs, false));
+
+    // No stateDir clears every remaining snapshot entry.
+    resetOverlayFastCache();
+    assert.equal(getOverlayFastDebugStats().cachedOverlays, 0);
+    assert.equal(getOverlayFastDebugStats().cachedTtlPools, 0);
+
+    // The TTL profile entry is stored under the bare normalized directory key, so an exact
+    // directory reset drops it without touching a prefix-similar directory's entry.
+    const store = { getAllTtlObservations: () => [] };
+    getCachedTtlProfile(store, dirA, 'gemini-2.5-pro', nowMs, { indexSig: 'sig-a' });
+    getCachedTtlProfile(store, dirB, 'gemini-2.5-pro', nowMs, { indexSig: 'sig-b' });
+    assert.equal(getOverlayFastDebugStats().cachedTtlPools, 2);
+    resetOverlayFastCache(dirA);
+    assert.equal(getOverlayFastDebugStats().cachedTtlPools, 1);
+    resetOverlayFastCache();
+    assert.equal(getOverlayFastDebugStats().cachedTtlPools, 0);
+  } finally {
+    resetOverlayFastCache();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
