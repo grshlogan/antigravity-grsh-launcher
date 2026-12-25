@@ -15,7 +15,7 @@ use crate::{
         AccountStatsCache, EPOCH_SENTINEL_MS, LEDGER_LOCK_TIMEOUT_MS, SnapshotBaseline,
         UnclaimedFingerprint, UsageAutoProbeStatus, UsageLedgerFile, UsageQuotaSnapshot,
         UsageSoloWindow, acquire_usage_ledger_lock, append_cli_quota_snapshot_with_folding,
-        build_usage_ledger_with_context, detect_current_fingerprint_for_dir,
+        build_usage_ledger_with_context, delete_quota_snapshot, detect_current_fingerprint_for_dir,
         effective_app_state_dir_override, load_account_stats_sidecar, load_auto_probe_status,
         load_ledger_file, local_timezone_offset_minutes, merge_account_stats_sidecar,
         parse_flexible_datetime_ms, parse_iso_ms, remove_account_from_stats_sidecar,
@@ -58,11 +58,27 @@ static SOLO_WINDOW_SEQ: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 struct QuotaCanaryCache {
     agy_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agy_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agy_mtime_ms: Option<u64>,
     core_pid: u32,
     #[serde(default)]
     core_creation_ticks: u64,
     app_port: u16,
     verified_at_ms: u64,
+}
+
+fn file_size_and_mtime_ms(path: &Path) -> Option<(u64, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    let size = meta.len();
+    let mtime_ms = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis() as u64;
+    Some((size, mtime_ms))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2331,6 +2347,41 @@ impl Context {
         Ok(json!(self.build_ledger(&ledger)))
     }
 
+    pub fn delete_usage_quota_snapshot(&mut self, snapshot_id: &str) -> Result<Value> {
+        self.assert_settings(true)?;
+        let snapshot_id = snapshot_id.trim();
+        if snapshot_id.is_empty() {
+            return Err(ConfigError::new(
+                "CONFIG_INVALID",
+                "id",
+                "额度快照 ID 不能为空。",
+            ));
+        }
+        let state_dir = self.usage_state_dir()?;
+        let ledger_path = self.usage_ledger_path()?;
+        let _ledger_lock =
+            acquire_usage_ledger_lock(&self.root, &state_dir, LEDGER_LOCK_TIMEOUT_MS)?;
+        let mut ledger = load_ledger_file(&self.root, &ledger_path)?;
+        let deleted = delete_quota_snapshot(&mut ledger, snapshot_id).ok_or_else(|| {
+            ConfigError::new("USAGE_SNAPSHOT_NOT_FOUND", "id", "指定的额度快照不存在。")
+        })?;
+        save_ledger_file(&self.root, &ledger_path, &mut ledger)?;
+        drop(_ledger_lock);
+        self.sync_ledger_stats(&mut ledger, false)?;
+        Ok(json!({
+            "deleted_id": deleted.snapshot.id,
+            "account_id": deleted.snapshot.account_id,
+            "bucket": deleted.snapshot.bucket,
+            "window": deleted.snapshot.window,
+            "remaining_pct": deleted.snapshot.remaining_pct,
+            "recorded_at_ms": deleted.snapshot.recorded_at_ms,
+            "baseline_removed": deleted.baseline_removed,
+            "solo_claim_removed": deleted.solo_claim_removed,
+            "remaining_snapshots": ledger.quota_snapshots.len(),
+            "ledger": self.build_ledger(&ledger),
+        }))
+    }
+
     pub fn set_usage_solo_window(&mut self, query: SetUsageSoloWindowQuery) -> Result<Value> {
         self.assert_settings(true)?;
         let state_dir = self.usage_state_dir()?;
@@ -2825,12 +2876,10 @@ impl Context {
         } else {
             None
         };
-        let proxy_running = win32::processes().ok().is_some_and(|processes| {
-            self.recorded(Kind::Core, &processes).is_some_and(|core| {
-                win32::listeners().ok().is_some_and(|rows| {
-                    owned_listener(&rows, self.effective.proxy.app_port, core.pid)
-                })
-            })
+        let proxy_running = self.recorded_by_pid(Kind::Core).is_some_and(|core| {
+            win32::listeners()
+                .ok()
+                .is_some_and(|rows| owned_listener(&rows, self.effective.proxy.app_port, core.pid))
         });
         let cli_token_file_present = if portable_enabled && force_file_token_storage {
             portable_home
@@ -2887,8 +2936,7 @@ impl Context {
     }
 
     fn verify_owned_core_and_agy(&self) -> Result<(u32, u64, PathBuf)> {
-        let processes = win32::processes()?;
-        let core = self.recorded(Kind::Core, &processes).ok_or_else(|| {
+        let core = self.recorded_by_pid(Kind::Core).ok_or_else(|| {
             ConfigError::new(
                 "QUOTA_CLI_CORE_REQUIRED",
                 "proxy",
@@ -3134,18 +3182,36 @@ impl Context {
     ) -> Result<Value> {
         let state_dir = self.usage_state_dir()?;
         let app_port = self.effective.proxy.app_port;
-        let agy_sha256 = crate::hash_file(agy_exe)?;
         let now_before_canary = io::now_ms();
+        let current_meta = file_size_and_mtime_ms(agy_exe);
+        let mut agy_sha256: Option<String> = None;
         let canary_cached_ok = !force_canary
             && self.load_canary_cache(&state_dir).is_some_and(|cache| {
-                cache.agy_sha256 == agy_sha256
-                    && cache.core_pid == core_pid
+                let meta_valid = cache.core_pid == core_pid
                     && cache.core_creation_ticks != 0
                     && cache.core_creation_ticks == core_creation_ticks
                     && cache.app_port == app_port
                     && now_before_canary >= cache.verified_at_ms
                     && now_before_canary.saturating_sub(cache.verified_at_ms)
-                        <= QUOTA_CANARY_CACHE_TTL_MS
+                        <= QUOTA_CANARY_CACHE_TTL_MS;
+                if !meta_valid {
+                    return false;
+                }
+                if let (Some((size, mtime_ms)), Some(c_size), Some(c_mtime)) =
+                    (current_meta, cache.agy_size, cache.agy_mtime_ms)
+                    && size == c_size
+                    && mtime_ms == c_mtime
+                {
+                    return true;
+                }
+                match crate::hash_file(agy_exe) {
+                    Ok(hash) => {
+                        let matched = cache.agy_sha256 == hash;
+                        agy_sha256 = Some(hash);
+                        matched
+                    }
+                    Err(_) => false,
+                }
             });
 
         let portable_env_owned = if self.effective.portable.enabled {
@@ -3272,10 +3338,21 @@ impl Context {
                     "未能证明 CLI 严格经受控回环代理且失败关闭；已拒绝直连风险。",
                 ));
             }
+            let verified_sha256 = match agy_sha256 {
+                Some(h) => h,
+                None => crate::hash_file(agy_exe)?,
+            };
+            let (agy_size, agy_mtime_ms) =
+                match current_meta.or_else(|| file_size_and_mtime_ms(agy_exe)) {
+                    Some((s, m)) => (Some(s), Some(m)),
+                    None => (None, None),
+                };
             self.save_canary_cache(
                 &state_dir,
                 &QuotaCanaryCache {
-                    agy_sha256,
+                    agy_sha256: verified_sha256,
+                    agy_size,
+                    agy_mtime_ms,
                     core_pid,
                     core_creation_ticks,
                     app_port,
@@ -3334,28 +3411,48 @@ impl Context {
         }
         let first_readings = parse_agy_usage_json(&output.stdout)?;
         let ledger_path = self.usage_ledger_path()?;
-        let existing_snapshots = load_ledger_file(&self.root, &ledger_path)?.quota_snapshots;
-        let (readings, _extra_reads) =
-            probe_with_bounce_debounce(first_readings, account_id, &existing_snapshots, 2, |_| {
-                thread::sleep(Duration::from_secs(2));
-                let extra_out = win32::run_captured(
-                    agy_exe,
-                    &cli_args,
-                    &self.root,
-                    &real_env,
-                    Duration::from_secs(QUOTA_CLI_TIMEOUT_SECS),
-                    QUOTA_CLI_MAX_STDOUT,
-                    QUOTA_CLI_MAX_STDERR,
-                )
-                .ok()?;
-                if extra_out.exit_code != Some(0) || extra_out.stdout_truncated {
-                    return None;
-                }
-                parse_agy_usage_json(&extra_out.stdout).ok()
-            });
-        let _ledger_lock =
+        let mut _ledger_lock =
             acquire_usage_ledger_lock(&self.root, &state_dir, LEDGER_LOCK_TIMEOUT_MS)?;
         let mut ledger = load_ledger_file(&self.root, &ledger_path)?;
+        let readings = if has_suspected_bounce(&first_readings, account_id, &ledger.quota_snapshots)
+        {
+            let existing_snapshots = ledger
+                .quota_snapshots
+                .iter()
+                .filter(|s| s.account_id == account_id)
+                .cloned()
+                .collect::<Vec<_>>();
+            drop(_ledger_lock);
+            let (debounced, _extra_reads) = probe_with_bounce_debounce(
+                first_readings,
+                account_id,
+                &existing_snapshots,
+                2,
+                |_| {
+                    thread::sleep(Duration::from_secs(2));
+                    let extra_out = win32::run_captured(
+                        agy_exe,
+                        &cli_args,
+                        &self.root,
+                        &real_env,
+                        Duration::from_secs(QUOTA_CLI_TIMEOUT_SECS),
+                        QUOTA_CLI_MAX_STDOUT,
+                        QUOTA_CLI_MAX_STDERR,
+                    )
+                    .ok()?;
+                    if extra_out.exit_code != Some(0) || extra_out.stdout_truncated {
+                        return None;
+                    }
+                    parse_agy_usage_json(&extra_out.stdout).ok()
+                },
+            );
+            _ledger_lock =
+                acquire_usage_ledger_lock(&self.root, &state_dir, LEDGER_LOCK_TIMEOUT_MS)?;
+            ledger = load_ledger_file(&self.root, &ledger_path)?;
+            debounced
+        } else {
+            first_readings
+        };
         self.refresh_ledger_stats_before_snapshot(&mut ledger)?;
         let now = io::now_ms();
         let baseline = ledger

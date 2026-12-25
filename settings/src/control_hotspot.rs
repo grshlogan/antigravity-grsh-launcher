@@ -12,6 +12,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) const HOTSPOT_TUN_IP: &str = "198.18.0.1";
+pub(crate) const HOTSPOT_TUN_CIDR: &str = "198.18.0.1/30";
+pub(crate) const HOTSPOT_TUN_DNS_PEER: &str = "198.18.0.2";
+pub(crate) const HOTSPOT_TUN_MTU: u16 = 1500;
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub(crate) struct HotspotDiagnostics {
+    pub link_speed_mbps: Option<u64>,
+    pub active_band: Option<String>,
+    pub band_5ghz_supported: Option<bool>,
+    pub recent_11004_count: Option<u32>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub(crate) struct Observation {
     pub state: String,
@@ -60,6 +73,17 @@ pub(crate) trait HotspotSystem: Send + Sync {
     fn stop(&self, guid: &str, timeout: Duration) -> Result<()>;
     fn gateway_status(&self, tun_device: &str) -> Result<(bool, String)>;
     fn restart_icssvc(&self, timeout: Duration) -> Result<()>;
+    fn check_icssvc_ready(&self) -> Result<()> {
+        Ok(())
+    }
+    fn diagnostics(
+        &self,
+        _source_guid: Option<&str>,
+        _tun_device: &str,
+        _is_on: bool,
+    ) -> HotspotDiagnostics {
+        HotspotDiagnostics::default()
+    }
 }
 pub(crate) fn error(code: &str, message: &str) -> ConfigError {
     ConfigError::new(code, "hotspot", message)
@@ -71,13 +95,31 @@ pub(crate) fn sidecar_config(settings: &Settings, options: &Hotspot, secret: &st
     } else {
         options.normal_dns.trim()
     };
+    let dns = if proxy {
+        json!({
+            "enable": true,
+            "listen": format!("{HOTSPOT_TUN_IP}:53"),
+            "ipv6": false,
+            "enhanced-mode": "fake-ip",
+            "fake-ip-range": "198.18.0.1/16",
+            "nameserver": [nameserver]
+        })
+    } else {
+        json!({
+            "enable": true,
+            "listen": format!("{HOTSPOT_TUN_IP}:53"),
+            "ipv6": false,
+            "enhanced-mode": "redir-host",
+            "nameserver": [nameserver]
+        })
+    };
     json!({
         "mode":"rule","log-level":"silent","ipv6":false,
         "allow-lan":options.enable_fallback_proxy,"bind-address":"0.0.0.0",
         "mixed-port":if options.enable_fallback_proxy{options.fallback_mixed_port}else{0},
         "external-controller":format!("127.0.0.1:{}",options.controller_port),"secret":secret,
-        "tun":{"enable":true,"stack":"mixed","device":options.tun_device,"auto-route":false,"auto-detect-interface":false,"strict-route":false,"auto-redirect":false,"inet4-address":["198.19.0.1/30"],"dns-hijack":["any:53"]},
-        "dns":{"enable":true,"listen":"198.19.0.1:53","ipv6":false,"enhanced-mode":"fake-ip","fake-ip-range":"198.18.0.1/16","nameserver":[nameserver]},
+        "tun":{"enable":true,"stack":"mixed","device":options.tun_device,"mtu":HOTSPOT_TUN_MTU,"auto-route":false,"auto-detect-interface":false,"strict-route":false,"auto-redirect":false,"inet4-address":[HOTSPOT_TUN_CIDR],"dns-hijack":["any:53"]},
+        "dns":dns,
         "proxies":if proxy{json!([{"name":"RESI","type":"socks5","server":"127.0.0.1","port":settings.proxy.app_port,"udp":true}])}else{json!([])},
         "lan-allowed-ips":["127.0.0.1/8","192.168.137.0/24"],
         "rules":[if proxy{"MATCH,RESI"}else{"MATCH,DIRECT"}]
@@ -266,7 +308,22 @@ impl Context {
         } else {
             (false, String::new())
         };
-        json!({"is_admin":self.hotspot_system.is_admin(),"hotspot_running":observation.state=="on", "hotspot_session_active":session_active,"hotspot_mode":child.as_ref().map(|c|c.mode.as_str()).unwrap_or(&options.mode),"hotspot_state":observation.state,"hotspot_gateway_ready":gateway_ready,"hotspot_gateway_ip":gateway_ip,"hotspot_ssid":child.as_ref().map(|c|c.options.ssid.as_str()).unwrap_or(&options.ssid),"hotspot_band":child.as_ref().map(|c|c.options.band.as_str()).unwrap_or(&options.band),"hotspot_clients":observation.clients,"hotspot_max_clients":observation.max_clients,"hotspot_tun_ready":child.as_ref().is_some_and(|c|!c.source_guid.is_empty()&&self.hotspot_system.owns(c)),"hotspot_core_pid":child.as_ref().filter(|c|self.hotspot_system.owns(c)).map(|c|c.pid).unwrap_or(0),"hotspot_fallback_enabled":child.as_ref().map(|c|c.options.enable_fallback_proxy).unwrap_or(options.enable_fallback_proxy),"hotspot_fallback_port":child.as_ref().map(|c|c.options.fallback_mixed_port).unwrap_or(options.fallback_mixed_port),"hotspot_passphrase_configured":!options.passphrase.is_empty(),"hotspot_error":issue})
+        let diagnostics = if self.effective.modules.hotspot || child.is_some() {
+            let guid = child
+                .as_ref()
+                .map(|c| c.source_guid.as_str())
+                .filter(|g| !g.is_empty());
+            self.hotspot_system
+                .diagnostics(guid, tun_device, observation.state == "on")
+        } else {
+            HotspotDiagnostics::default()
+        };
+        let mut out = json!({"is_admin":self.hotspot_system.is_admin(),"hotspot_running":observation.state=="on", "hotspot_session_active":session_active,"hotspot_mode":child.as_ref().map(|c|c.mode.as_str()).unwrap_or(&options.mode),"hotspot_state":observation.state,"hotspot_gateway_ready":gateway_ready,"hotspot_gateway_ip":gateway_ip,"hotspot_ssid":child.as_ref().map(|c|c.options.ssid.as_str()).unwrap_or(&options.ssid),"hotspot_band":child.as_ref().map(|c|c.options.band.as_str()).unwrap_or(&options.band),"hotspot_clients":observation.clients,"hotspot_max_clients":observation.max_clients,"hotspot_tun_ready":child.as_ref().is_some_and(|c|!c.source_guid.is_empty()&&self.hotspot_system.owns(c)),"hotspot_core_pid":child.as_ref().filter(|c|self.hotspot_system.owns(c)).map(|c|c.pid).unwrap_or(0),"hotspot_fallback_enabled":child.as_ref().map(|c|c.options.enable_fallback_proxy).unwrap_or(options.enable_fallback_proxy),"hotspot_fallback_port":child.as_ref().map(|c|c.options.fallback_mixed_port).unwrap_or(options.fallback_mixed_port),"hotspot_passphrase_configured":!options.passphrase.is_empty(),"hotspot_error":issue});
+        out["link_speed_mbps"] = json!(diagnostics.link_speed_mbps);
+        out["active_band"] = json!(diagnostics.active_band);
+        out["band_5ghz_supported"] = json!(diagnostics.band_5ghz_supported);
+        out["recent_11004_count"] = json!(diagnostics.recent_11004_count);
+        out
     }
     pub fn set_hotspot_mode(&mut self, mode: &str) -> Result<()> {
         self.assert_hotspot_module_enabled()?;
@@ -311,7 +368,7 @@ impl Context {
         }
         if options.mode == "proxy" {
             let process = self
-                .recorded(Kind::Core, &win32::processes()?)
+                .recorded_by_pid(Kind::Core)
                 .ok_or_else(|| error("HOTSPOT_CORE_REQUIRED", "代理热点需要已归属的主核心。"))?;
             if !owned_listener(
                 &win32::listeners()?,
@@ -324,6 +381,7 @@ impl Context {
                 ));
             }
         }
+        self.hotspot_system.check_icssvc_ready()?;
         let runtime = hotspot_runtime_dir(&self.root, &self.effective.paths.state)?;
         let config = runtime.join("sidecar.json");
         let value = sidecar_config(&self.effective, &options, &win32::random_token()?);
@@ -382,7 +440,14 @@ impl Context {
             self.save_hotspot(&child)?;
             self.hotspot_system.apply_environment(&child)?;
             self.hotspot_system.configure(&child)?;
-            self.hotspot_system.start(&child.source_guid, timeout)?;
+            self.hotspot_system
+                .start(&child.source_guid, timeout)
+                .map_err(|mut err| {
+                    if err.code == "HOTSPOT_START" && child.options.band == "5ghz" {
+                        err.message = "Windows 拒绝在 5 GHz 频段启动热点（部分地区监管或无线网卡驱动会限制 5 GHz SoftAP）；建议切回 auto 或 2.4 GHz 频段后重试。".into();
+                    }
+                    err
+                })?;
             self.wait_hotspot(&child.source_guid, "on", timeout)?;
             self.wait_hotspot_gateway(&child, Duration::from_millis(3000).min(timeout))?;
             Ok(())
@@ -411,7 +476,13 @@ impl Context {
         } else {
             Ok(())
         };
-        for result in [stop, restore, self.hotspot_system.stop_child(child)] {
+        let stop_child = self.hotspot_system.stop_child(child);
+        let remove_record = if restore.is_ok() && stop_child.is_ok() {
+            io::remove_file(&self.hotspot_path()?)
+        } else {
+            Ok(())
+        };
+        for result in [stop, restore, stop_child, remove_record] {
             if let Err(error) = result
                 && first.is_none()
             {
@@ -421,7 +492,7 @@ impl Context {
         if let Some(error) = first {
             return Err(error);
         }
-        io::remove_file(&self.hotspot_path()?)
+        Ok(())
     }
     pub fn stop_hotspot(&mut self) -> Result<()> {
         self.assert_hotspot_module_enabled()?;

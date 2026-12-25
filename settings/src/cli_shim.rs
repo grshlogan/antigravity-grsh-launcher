@@ -199,18 +199,25 @@ fn is_reparse_or_symlink(path: &Path) -> bool {
 
 fn lexical_absolute_home(explicit: &Path) -> Result<PathBuf> {
     let raw = explicit.to_string_lossy();
-    if raw.trim().is_empty() || raw.chars().any(char::is_control) {
+    if raw.trim().is_empty() {
         return Err(ConfigError::new(
             "PATH_INVALID",
             "portable.home_dir",
-            "指定的 --ag-home 路径无效。",
+            "指定的 --ag-home 路径不能为空。",
+        ));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(ConfigError::new(
+            "PATH_INVALID",
+            "portable.home_dir",
+            "指定的 --ag-home 路径包含不允许的控制字符。",
         ));
     }
     let abs = std::path::absolute(explicit).map_err(|_| {
         ConfigError::new(
             "PATH_INVALID",
             "portable.home_dir",
-            "指定的 --ag-home 路径无效。",
+            "无法解析指定的 --ag-home 绝对路径。",
         )
     })?;
     let mut normalized = PathBuf::new();
@@ -729,10 +736,20 @@ pub fn check_cli_environment(root: &Path, home_override: Option<&Path>) -> Value
                 None,
                 Some((
                     "PATH_REPARSE",
-                    "指定的 --ag-home 或其父目录不能是符号链接或重解析点。",
+                    "指定的 --ag-home 或其父目录不能是符号链接或重解析点。".to_string(),
                 )),
             ),
-            Err(_) => (None, Some(("PATH_INVALID", "指定的 --ag-home 路径无效。"))),
+            Err(err) => (
+                None,
+                Some((
+                    "PATH_INVALID",
+                    if err.message.trim().is_empty() {
+                        "指定的 --ag-home 路径无效。".to_string()
+                    } else {
+                        err.message
+                    },
+                )),
+            ),
         }
     } else if settings.portable.enabled {
         (
@@ -753,10 +770,14 @@ pub fn check_cli_environment(root: &Path, home_override: Option<&Path>) -> Value
         (
             false,
             Some("QUOTA_CLI_MISSING"),
-            Some("未找到 runtime/cli/agy.exe。"),
+            Some("未找到 runtime/cli/agy.exe。".to_string()),
         )
     } else if !proxy_running {
-        (false, Some("PROXY_REQUIRED"), Some("专用代理核心未运行。"))
+        (
+            false,
+            Some("PROXY_REQUIRED"),
+            Some("专用代理核心未运行。".to_string()),
+        )
     } else {
         (true, None, None)
     };

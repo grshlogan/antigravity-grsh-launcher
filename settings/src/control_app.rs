@@ -147,7 +147,7 @@ impl Context {
         if !self.effective.modules.langpack || !self.effective.langpack.enabled {
             return Ok(());
         }
-        let processes = win32::processes()?;
+        let processes = self.project_processes()?;
         let app = self
             .recorded(Kind::App, &processes)
             .ok_or_else(|| ConfigError::new("APP_REQUIRED", "app", "请先启动受管理的 App。"))?;
@@ -200,7 +200,7 @@ impl Context {
         Ok(())
     }
     pub fn stop_langpack(&self) -> Result<()> {
-        if let Some(process) = self.recorded(Kind::Langpack, &win32::processes()?) {
+        if let Some(process) = self.recorded_by_pid(Kind::Langpack) {
             atomic_write(&self.state("langpack.stop")?, b"stop")?;
             if !win32::wait(
                 &process,
@@ -227,7 +227,7 @@ impl Context {
     pub fn start_app(&mut self) -> Result<()> {
         self.assert_app_module_enabled()?;
         self.assert_settings(false)?;
-        let processes = win32::processes()?;
+        let processes = self.project_processes()?;
         if self.recorded(Kind::App, &processes).is_some() {
             return self.start_langpack();
         }
@@ -336,7 +336,7 @@ impl Context {
         self.start_langpack()
     }
     pub fn stop_app(&mut self) -> Result<()> {
-        let processes = win32::processes()?;
+        let processes = self.project_processes()?;
         let Some(app) = self.recorded(Kind::App, &processes) else {
             if !self.all_app(&processes).is_empty() {
                 return Err(ConfigError::new(
@@ -390,7 +390,7 @@ impl Context {
             ));
         }
         for _ in 0..self.effective.lifecycle.retries {
-            if self.all_app(&win32::processes()?).is_empty() {
+            if self.all_app(&self.project_processes()?).is_empty() {
                 self.stop_langpack()?;
                 self.clear_identity(Kind::App)?;
                 io::remove_file(&self.state("langpack-target.json")?)?;

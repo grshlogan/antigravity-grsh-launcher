@@ -55,6 +55,7 @@ fn main() {
         }
     };
 
+    #[cfg(windows)]
     if !cli_shim::ignore_console_ctrl_signals() {
         eprintln!("[CTRL_HANDLER_WARN] 无法注册控制台中断处理程序，Ctrl+C 行为可能受限。");
     }
