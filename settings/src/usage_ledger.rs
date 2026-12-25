@@ -46,6 +46,34 @@ pub fn classify_quota_bucket(model_id: &str) -> &'static str {
     }
 }
 
+pub(crate) struct DeletedQuotaSnapshot {
+    pub snapshot: UsageQuotaSnapshot,
+    pub baseline_removed: bool,
+    pub solo_claim_removed: bool,
+}
+
+pub(crate) fn delete_quota_snapshot(
+    ledger: &mut UsageLedgerFile,
+    snapshot_id: &str,
+) -> Option<DeletedQuotaSnapshot> {
+    let pos = ledger
+        .quota_snapshots
+        .iter()
+        .position(|s| s.id == snapshot_id)?;
+    let snapshot = ledger.quota_snapshots.remove(pos);
+    let baseline_removed = ledger.snapshot_baselines.remove(snapshot_id).is_some();
+    let claims_before = ledger.solo_claimed_snapshot_ids.len();
+    ledger
+        .solo_claimed_snapshot_ids
+        .retain(|id| id != snapshot_id);
+    let solo_claim_removed = ledger.solo_claimed_snapshot_ids.len() != claims_before;
+    Some(DeletedQuotaSnapshot {
+        snapshot,
+        baseline_removed,
+        solo_claim_removed,
+    })
+}
+
 fn default_ledger_schema() -> u32 {
     1
 }

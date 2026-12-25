@@ -452,6 +452,7 @@ button:focus-visible {
 .ag-dot-warn { background: var(--ag-warn); }
 .ag-dot-over, .ag-dot-danger { background: var(--ag-danger); }
 .ag-dot-muted { background: var(--ag-muted); opacity: 0.55; }
+.ag-dot-hidden { display: none; }
 .ag-popover {
   position: absolute;
   bottom: calc(100% + 8px);
@@ -903,6 +904,10 @@ button:focus-visible {
   let capsuleEl = null;
   let dragHandleEl = null;
   let pillsBtnEl = null;
+  let cachePillEl = null;
+  let cacheDotEl = null;
+  let speedTtlValEl = null;
+  let speedTtlSubEl = null;
   let popoverEl = null;
   let popBodyEl = null;
   let redockBtnEl = null;
@@ -917,8 +922,12 @@ button:focus-visible {
   let observedAnchor = null;
   let rafId = null;
   let rafIsTimeout = false;
+  let layoutDebounceTimer = null;
+  let lastLayoutMutationMs = 0;
+  const LAYOUT_MUTATION_THROTTLE_MS = 250;
   let ttlTimer = null;
   let mutationObserver = null;
+  let observerHasSubtree = null;
   let resizeObserver = null;
   let domReadyListener = null;
   let tornDown = false;
@@ -965,7 +974,34 @@ button:focus-visible {
     }
   }
 
+  function scheduleLayoutThrottled() {
+    if (tornDown || !host || customPos !== null) return;
+    const now = Date.now();
+    const elapsed = lastLayoutMutationMs > 0 ? now - lastLayoutMutationMs : LAYOUT_MUTATION_THROTTLE_MS;
+    if (elapsed >= LAYOUT_MUTATION_THROTTLE_MS) {
+      if (layoutDebounceTimer !== null) {
+        clearTimeout(layoutDebounceTimer);
+        layoutDebounceTimer = null;
+      }
+      lastLayoutMutationMs = now;
+      scheduleLayout();
+      return;
+    }
+    if (layoutDebounceTimer !== null) return;
+    const waitMs = Math.max(16, LAYOUT_MUTATION_THROTTLE_MS - elapsed);
+    layoutDebounceTimer = setTimeout(() => {
+      layoutDebounceTimer = null;
+      if (tornDown || !host || customPos !== null) return;
+      lastLayoutMutationMs = Date.now();
+      scheduleLayout();
+    }, waitMs);
+  }
+
   function cancelScheduledLayout() {
+    if (layoutDebounceTimer !== null) {
+      try { clearTimeout(layoutDebounceTimer); } catch { /* ignore */ }
+      layoutDebounceTimer = null;
+    }
     if (rafId === null) return;
     try {
       if (rafIsTimeout) clearTimeout(rafId);
@@ -973,6 +1009,73 @@ button:focus-visible {
     } catch { /* ignore */ }
     rafId = null;
     rafIsTimeout = false;
+  }
+
+  function handleMutations(records) {
+    if (tornDown || !host) return;
+    let themeChanged = false;
+    let layoutChanged = false;
+    if (Array.isArray(records)) {
+      for (const rec of records) {
+        const t = rec?.target;
+        if (t === host || (host.contains && t && host.contains(t))) continue;
+        if (rec?.type === 'attributes') {
+          if (t === document.body || t === document.documentElement) {
+            if (
+              rec.attributeName === 'data-agy-theme' ||
+              rec.attributeName === 'data-newux-theme' ||
+              rec.attributeName === 'data-vscode-theme-kind' ||
+              rec.attributeName === 'class'
+            ) {
+              themeChanged = true;
+            }
+          }
+        } else if (customPos === null) {
+          layoutChanged = true;
+        }
+      }
+    } else {
+      themeChanged = true;
+      if (customPos === null) layoutChanged = true;
+    }
+    if (themeChanged) applyTheme();
+    if (layoutChanged) scheduleLayoutThrottled();
+  }
+
+  function attachMutationObserver() {
+    if (tornDown || typeof MutationObserver !== 'function') return;
+    const wantSubtree = customPos === null;
+    if (mutationObserver && observerHasSubtree === wantSubtree) return;
+    if (mutationObserver) {
+      try { mutationObserver.disconnect(); } catch { /* ignore */ }
+      mutationObserver = null;
+    }
+    try {
+      const obs = new MutationObserver(handleMutations);
+      const themeAttrFilter = ['class', 'data-agy-theme', 'data-newux-theme', 'data-vscode-theme-kind'];
+      if (document.documentElement) {
+        obs.observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: themeAttrFilter
+        });
+      }
+      if (document.body) {
+        const bodyOpts = {
+          attributes: true,
+          attributeFilter: themeAttrFilter
+        };
+        if (wantSubtree) {
+          bodyOpts.childList = true;
+          bodyOpts.subtree = true;
+        }
+        obs.observe(document.body, bodyOpts);
+      }
+      mutationObserver = obs;
+      observerHasSubtree = wantSubtree;
+    } catch {
+      mutationObserver = null;
+      observerHasSubtree = null;
+    }
   }
 
   function getEffectiveTtlSec() {
@@ -987,20 +1090,69 @@ button:focus-visible {
     return Math.max(0, Math.round(baseTtl - elapsedSec));
   }
 
-  function syncTtlTimer() {
-    const hasTtl = isFiniteNum(snapshot?.capsule?.ttl_remaining_sec ?? snapshot?.popover?.context?.ttl_remaining_sec);
-    if (!hasTtl || tornDown || !host) {
-      if (ttlTimer !== null) {
-        clearInterval(ttlTimer);
-        ttlTimer = null;
+  function stopTtlTimer() {
+    if (ttlTimer !== null) {
+      clearInterval(ttlTimer);
+      ttlTimer = null;
+    }
+  }
+
+  function computeTtlSubText(ttlSec) {
+    const ttlWarnSec = isFiniteNum(snapshot?.ttl_warn_sec) ? snapshot.ttl_warn_sec : 300;
+    const ttlSource = snapshot?.popover?.context?.ttl_source;
+    const ttlOverrideSec = snapshot?.ttl_override_sec;
+    if (isFiniteNum(ttlSec) && ttlSec <= ttlWarnSec) {
+      return '即将过期';
+    }
+    if (ttlSource === 'manual') {
+      if (isFiniteNum(ttlOverrideSec) && ttlOverrideSec >= 60) {
+        return ttlOverrideSec % 60 === 0
+          ? `自定义 TTL · ${ttlOverrideSec / 60}分钟`
+          : `自定义 TTL · ${Math.round(ttlOverrideSec)}秒`;
       }
+      return '自定义 TTL';
+    }
+    return '安全估算 · 动态缓存';
+  }
+
+  function updateTtlInPlace() {
+    const ttlSec = getEffectiveTtlSec();
+    const ttlWarnSec = isFiniteNum(snapshot?.ttl_warn_sec) ? snapshot.ttl_warn_sec : 300;
+    const warnTtl = isFiniteNum(ttlSec) && ttlSec <= ttlWarnSec;
+    if (cachePillEl) {
+      cachePillEl.classList.toggle('ag-pill-warn', warnTtl);
+      const tip = isFiniteNum(ttlSec) ? `缓存命中 · TTL ${formatTtl(ttlSec)}` : '缓存命中率';
+      cachePillEl.setAttribute('title', tip);
+    }
+    if (cacheDotEl) {
+      cacheDotEl.className = warnTtl
+        ? `ag-dot ${ttlSec <= 60 ? 'ag-dot-danger' : 'ag-dot-warn'}`
+        : 'ag-dot ag-dot-hidden';
+    }
+    if (popoverOpen && activeTab === 'speed') {
+      if (speedTtlValEl) speedTtlValEl.textContent = formatTtl(ttlSec);
+      if (speedTtlSubEl) speedTtlSubEl.textContent = computeTtlSubText(ttlSec);
+    }
+    return ttlSec;
+  }
+
+  function syncTtlTimer() {
+    const ttlSec = getEffectiveTtlSec();
+    const isHidden = Boolean(document.hidden);
+    if (ttlSec === null || ttlSec <= 0 || isHidden || tornDown || !host) {
+      stopTtlTimer();
       return;
     }
     if (ttlTimer === null) {
       ttlTimer = setInterval(() => {
-        if (tornDown || !host) return;
-        renderCapsule();
-        if (popoverOpen && activeTab === 'speed') renderPopoverBody();
+        if (tornDown || !host || document.hidden) {
+          stopTtlTimer();
+          return;
+        }
+        const remaining = updateTtlInPlace();
+        if (remaining === null || remaining <= 0) {
+          stopTtlTimer();
+        }
       }, 1000);
     }
   }
@@ -1238,6 +1390,8 @@ button:focus-visible {
   function renderCapsule() {
     if (!pillsBtnEl) return;
     clearChildren(pillsBtnEl);
+    cachePillEl = null;
+    cacheDotEl = null;
 
     const data = snapshot || {};
     const capsule = data.capsule || {};
@@ -1270,9 +1424,12 @@ button:focus-visible {
         pillsBtnEl.appendChild(makePill(slot, 'Ctx', formatPct(pct, 1), cls, '', tip));
       } else if (slot === 'cache_pct') {
         const warnTtl = isFiniteNum(ttlSec) && ttlSec <= ttlWarnSec;
-        const dotCls = warnTtl ? (ttlSec <= 60 ? 'ag-dot-danger' : 'ag-dot-warn') : '';
+        const dotCls = warnTtl ? (ttlSec <= 60 ? 'ag-dot-danger' : 'ag-dot-warn') : 'ag-dot-hidden';
         const tip = isFiniteNum(ttlSec) ? `缓存命中 · TTL ${formatTtl(ttlSec)}` : '缓存命中率';
-        pillsBtnEl.appendChild(makePill(slot, 'Hit', formatHitRatePct(capsule.cache_hit_rate), warnTtl ? 'ag-pill-warn' : '', dotCls, tip));
+        const pill = makePill(slot, 'Hit', formatHitRatePct(capsule.cache_hit_rate), warnTtl ? 'ag-pill-warn' : '', dotCls, tip);
+        cachePillEl = pill;
+        cacheDotEl = pill.querySelector('.ag-dot');
+        pillsBtnEl.appendChild(pill);
       } else if (slot === 'tps') {
         const rawTps = speedMode === 'decode' ? capsule.tps_decode : capsule.tps_e2e;
         const hasTps = isFiniteNum(rawTps);
@@ -1439,7 +1596,6 @@ button:focus-visible {
     const speed = snapshot?.popover?.speed || {};
     const capsule = snapshot?.capsule || {};
     const diag = speed.cache_diagnostics || {};
-    const ttlWarnSec = isFiniteNum(snapshot?.ttl_warn_sec) ? snapshot.ttl_warn_sec : 300;
     const ttlSec = getEffectiveTtlSec();
 
     const grid = el('div', 'ag-readout-grid');
@@ -1448,21 +1604,10 @@ button:focus-visible {
     grid.appendChild(makeReadoutCell('E2E TPS', isFiniteNum(tpsE2e) ? `${formatTps(tpsE2e)} t/s` : '--', `15m 均值 ${isFiniteNum(speed.recent_15m_tps_e2e) ? formatTps(speed.recent_15m_tps_e2e) : '--'}`));
     grid.appendChild(makeReadoutCell('Decode TPS', isFiniteNum(tpsDecode) ? `${formatTps(tpsDecode)} t/s` : '--', `15m 均值 ${isFiniteNum(speed.recent_15m_tps_decode) ? formatTps(speed.recent_15m_tps_decode) : '--'}`));
     grid.appendChild(makeReadoutCell('TTFT P50 / P95', `${formatMs(speed.ttft_p50_ms)} / ${formatMs(speed.ttft_p95_ms)}`, `最新 ${formatMs(capsule.ttft_ms)}`));
-    const ttlSource = snapshot?.popover?.context?.ttl_source;
-    const ttlOverrideSec = snapshot?.ttl_override_sec;
-    let ttlSub = '安全估算 · 动态缓存';
-    if (isFiniteNum(ttlSec) && ttlSec <= ttlWarnSec) {
-      ttlSub = '即将过期';
-    } else if (ttlSource === 'manual') {
-      if (isFiniteNum(ttlOverrideSec) && ttlOverrideSec >= 60) {
-        ttlSub = ttlOverrideSec % 60 === 0
-          ? `自定义 TTL · ${ttlOverrideSec / 60}分钟`
-          : `自定义 TTL · ${Math.round(ttlOverrideSec)}秒`;
-      } else {
-        ttlSub = '自定义 TTL';
-      }
-    }
-    grid.appendChild(makeReadoutCell('缓存 TTL', formatTtl(ttlSec), ttlSub));
+    const ttlCell = makeReadoutCell('缓存 TTL', formatTtl(ttlSec), computeTtlSubText(ttlSec));
+    speedTtlValEl = ttlCell.querySelector('.ag-readout-val');
+    speedTtlSubEl = ttlCell.querySelector('.ag-readout-sub');
+    grid.appendChild(ttlCell);
     body.appendChild(grid);
 
     // Cache invalidation counts (open-canvas hairline KV list, zero nested boxes)
@@ -1742,6 +1887,7 @@ button:focus-visible {
       startBottom,
       moved: false
     };
+    cancelScheduledLayout();
     syncHostZIndex();
   }
 
@@ -1782,12 +1928,14 @@ button:focus-visible {
     syncHostZIndex();
     if (didMove && customPos) {
       saveCustomPos(customPos);
+      attachMutationObserver();
     }
   }
 
   function resetDock() {
     customPos = null;
     saveCustomPos(null);
+    attachMutationObserver();
     updatePosition();
   }
 
@@ -1930,6 +2078,16 @@ button:focus-visible {
       setPopoverOpen(false);
     });
 
+    addListener(document, 'visibilitychange', () => {
+      if (tornDown || !host) return;
+      if (document.hidden) {
+        stopTtlTimer();
+      } else {
+        updateTtlInPlace();
+        syncTtlTimer();
+      }
+    });
+
     if (typeof ResizeObserver === 'function') {
       try {
         resizeObserver = new ResizeObserver(() => scheduleLayout());
@@ -1937,37 +2095,7 @@ button:focus-visible {
       } catch { resizeObserver = null; }
     }
 
-    if (typeof MutationObserver === 'function') {
-      try {
-        mutationObserver = new MutationObserver(records => {
-          if (tornDown || !host) return;
-          let themeChanged = false;
-          let layoutChanged = false;
-          if (Array.isArray(records)) {
-            for (const rec of records) {
-              const t = rec?.target;
-              if (t === host) continue;
-              if (rec?.type === 'attributes' && (rec.attributeName === 'data-agy-theme' || rec.attributeName === 'data-newux-theme')) {
-                themeChanged = true;
-              } else {
-                layoutChanged = true;
-              }
-            }
-          } else {
-            themeChanged = true;
-            layoutChanged = true;
-          }
-          if (themeChanged) applyTheme();
-          if (layoutChanged) scheduleLayout();
-        });
-        mutationObserver.observe(document.body, {
-          childList: true,
-          subtree: true,
-          attributes: true,
-          attributeFilter: ['style', 'class', 'hidden', 'data-agy-theme', 'data-newux-theme']
-        });
-      } catch { mutationObserver = null; }
-    }
+    attachMutationObserver();
 
     return true;
   }
@@ -1978,13 +2106,11 @@ button:focus-visible {
     popoverOpen = false;
     dragging = null;
     cancelScheduledLayout();
-    if (ttlTimer !== null) {
-      clearInterval(ttlTimer);
-      ttlTimer = null;
-    }
+    stopTtlTimer();
     if (mutationObserver) {
       try { mutationObserver.disconnect(); } catch { /* ignore */ }
       mutationObserver = null;
+      observerHasSubtree = null;
     }
     if (resizeObserver) {
       try { resizeObserver.disconnect(); } catch { /* ignore */ }
@@ -2005,6 +2131,10 @@ button:focus-visible {
     capsuleEl = null;
     dragHandleEl = null;
     pillsBtnEl = null;
+    cachePillEl = null;
+    cacheDotEl = null;
+    speedTtlValEl = null;
+    speedTtlSubEl = null;
     popoverEl = null;
     popBodyEl = null;
     redockBtnEl = null;

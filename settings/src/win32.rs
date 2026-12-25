@@ -12,8 +12,9 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_INVALID_WINDOW_HANDLE, FILETIME, GetLastError, HANDLE, HWND,
-        INVALID_HANDLE_VALUE, LPARAM, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_WINDOW_HANDLE, FILETIME,
+        GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LocalFree, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
     },
     NetworkManagement::IpHelper::{
         GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
@@ -103,6 +104,7 @@ fn dotnet_ticks(value: FILETIME) -> Option<u64> {
 #[derive(Clone, Debug)]
 pub(crate) struct Process {
     pub pid: u32,
+    #[allow(dead_code)]
     pub parent: u32,
     pub exe: PathBuf,
     pub creation_ticks: u64,
@@ -121,17 +123,30 @@ pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
         .eq_ignore_ascii_case(&b.to_string_lossy().replace('/', "\\"))
 }
 
-fn from_handle(handle: &Handle, pid: u32, parent: u32) -> Option<Process> {
-    let mut path = vec![0_u16; 32768];
-    let mut length = path.len() as u32;
+fn query_image_path(handle: &Handle, buf: &mut Vec<u16>) -> Option<PathBuf> {
+    if buf.len() < 4096 {
+        buf.resize(4096, 0);
+    }
+    loop {
+        let mut length = buf.len() as u32;
+        // SAFETY: `buf` is initialized and writable for `length` UTF-16 code units; handle is live.
+        if unsafe { QueryFullProcessImageNameW(handle.0, 0, buf.as_mut_ptr(), &mut length) } != 0 {
+            return Some(PathBuf::from(decode(&buf[..length as usize])));
+        }
+        // SAFETY: reads this thread's last Win32 error immediately after the failed call.
+        let err = unsafe { GetLastError() };
+        if err == ERROR_INSUFFICIENT_BUFFER && buf.len() < 32768 {
+            buf.resize(32768, 0);
+            continue;
+        }
+        return None;
+    }
+}
+fn from_handle_with_exe(handle: &Handle, pid: u32, parent: u32, exe: PathBuf) -> Option<Process> {
     let mut created = FILETIME::default();
     let mut exit = FILETIME::default();
     let mut kernel = FILETIME::default();
     let mut user = FILETIME::default();
-    // SAFETY: all output pointers reference initialized writable buffers of the declared lengths; handle is live.
-    if unsafe { QueryFullProcessImageNameW(handle.0, 0, path.as_mut_ptr(), &mut length) } == 0 {
-        return None;
-    }
     // SAFETY: the owned handle supports querying; FILETIME outputs live for the call.
     if unsafe { GetProcessTimes(handle.0, &mut created, &mut exit, &mut kernel, &mut user) } == 0 {
         return None;
@@ -140,10 +155,15 @@ fn from_handle(handle: &Handle, pid: u32, parent: u32) -> Option<Process> {
     Some(Process {
         pid,
         parent,
-        exe: PathBuf::from(decode(&path[..length as usize])),
+        exe,
         creation_ticks: dotnet_ticks(created)?,
         args: split_command(&command).unwrap_or_default(),
     })
+}
+fn from_handle(handle: &Handle, pid: u32, parent: u32) -> Option<Process> {
+    let mut path = vec![0_u16; 4096];
+    let exe = query_image_path(handle, &mut path)?;
+    from_handle_with_exe(handle, pid, parent, exe)
 }
 fn command_line(handle: &Handle) -> Option<String> {
     let mut needed = 0;
@@ -220,7 +240,9 @@ pub(crate) fn process(pid: u32) -> Option<Process> {
     let handle = Handle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })?;
     from_handle(&handle, pid, 0)
 }
-pub(crate) fn processes() -> Result<Vec<Process>> {
+pub(crate) fn processes_matching(
+    mut matches: impl FnMut(u32, &Path) -> bool,
+) -> Result<Vec<Process>> {
     // SAFETY: snapshot flags and PID 0 are defined for system-wide process enumeration.
     let snapshot = Handle::new(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) })
         .ok_or_else(|| error("processes"))?;
@@ -228,12 +250,19 @@ pub(crate) fn processes() -> Result<Vec<Process>> {
         dwSize: size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
     };
+    let mut path_buf = vec![0_u16; 4096];
     let mut result = Vec::new();
     // SAFETY: entry is correctly sized, initialized and writable; snapshot remains open.
     let mut present = unsafe { Process32FirstW(snapshot.0, &mut entry) } != 0;
     while present {
-        if let Some(mut item) = process(entry.th32ProcessID) {
-            item.parent = entry.th32ParentProcessID;
+        let pid = entry.th32ProcessID;
+        if let Some(handle) =
+            // SAFETY: OpenProcess takes a numeric PID and returns a separately owned handle, if accessible.
+            Handle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })
+            && let Some(exe) = query_image_path(&handle, &mut path_buf)
+            && matches(pid, &exe)
+            && let Some(item) = from_handle_with_exe(&handle, pid, entry.th32ParentProcessID, exe)
+        {
             result.push(item);
         }
         // SAFETY: same valid snapshot and output structure as above.
@@ -1109,5 +1138,19 @@ mod tests {
         assert_eq!(bounded.exit_code, Some(0));
         assert_eq!(bounded.stdout.len(), 16);
         assert!(bounded.stdout_truncated);
+    }
+    #[test]
+    fn processes_matching_filters_before_heavy_query() {
+        let self_pid = std::process::id();
+        let self_exe = std::env::current_exe().unwrap();
+        let matched = processes_matching(|pid, exe| pid == self_pid && same_path(exe, &self_exe))
+            .expect("filtered snapshot");
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].pid, self_pid);
+        assert!(same_path(&matched[0].exe, &self_exe));
+        assert!(matched[0].creation_ticks > DOTNET_EPOCH);
+
+        let excluded = processes_matching(|_, _| false).expect("empty filtered snapshot");
+        assert!(excluded.is_empty());
     }
 }

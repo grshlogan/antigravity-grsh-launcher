@@ -1,5 +1,8 @@
 //! Native Windows hotspot boundary. No PowerShell and no physical-adapter fallback.
-use crate::control::hotspot::{Environment, HotspotSystem, Observation, Plan, Sidecar, error};
+use crate::control::hotspot::{
+    Environment, HOTSPOT_TUN_DNS_PEER, HOTSPOT_TUN_IP, HotspotDiagnostics, HotspotSystem,
+    Observation, Plan, Sidecar, error,
+};
 use crate::{Result, win32};
 use std::{
     mem::MaybeUninit,
@@ -178,6 +181,58 @@ struct GatewayRow {
     alias: String,
     description: String,
     is_meta_tun: bool,
+    transmit_link_speed: u64,
+    receive_link_speed: u64,
+}
+
+fn link_speed_mbps_from_bps(tx_bps: u64, rx_bps: u64) -> Option<u64> {
+    let valid = |v: u64| v > 0 && v != u64::MAX;
+    let best = match (valid(tx_bps), valid(rx_bps)) {
+        (true, true) => Some(tx_bps.max(rx_bps)),
+        (true, false) => Some(tx_bps),
+        (false, true) => Some(rx_bps),
+        (false, false) => None,
+    }?;
+    Some((best / 1_000_000).max(1))
+}
+
+fn evaluate_gateway_and_link_speed(
+    rows: &[GatewayRow],
+    tun_device: &str,
+) -> (bool, String, Option<u64>) {
+    let mut apipa_detected = false;
+    let mut apipa_speed = None;
+    for row in rows {
+        if row.oper_status != IfOperStatusUp {
+            continue;
+        }
+        if row.if_type == IF_TYPE_SOFTWARE_LOOPBACK || row.ip.is_loopback() {
+            continue;
+        }
+        if row.is_meta_tun || row.alias.eq_ignore_ascii_case(tun_device) {
+            continue;
+        }
+        if row.ip == Ipv4Addr::new(192, 168, 137, 1) && row.prefix_length == 24 {
+            let speed = link_speed_mbps_from_bps(row.transmit_link_speed, row.receive_link_speed);
+            return (true, "192.168.137.1".into(), speed);
+        }
+        let octets = row.ip.octets();
+        if octets[0] == 169
+            && octets[1] == 254
+            && is_wifi_or_virtual_ap(row.if_type, &row.description)
+        {
+            apipa_detected = true;
+            if apipa_speed.is_none() {
+                apipa_speed =
+                    link_speed_mbps_from_bps(row.transmit_link_speed, row.receive_link_speed);
+            }
+        }
+    }
+    if apipa_detected {
+        (false, "169.254.x.x".into(), apipa_speed)
+    } else {
+        (false, String::new(), None)
+    }
 }
 
 fn is_wifi_or_virtual_ap(if_type: u32, description: &str) -> bool {
@@ -190,37 +245,13 @@ fn is_wifi_or_virtual_ap(if_type: u32, description: &str) -> bool {
         || lower.contains("microsoft wi-fi")
 }
 
+#[cfg(test)]
 fn evaluate_gateway_rows(rows: &[GatewayRow], tun_device: &str) -> (bool, String) {
-    let mut apipa_detected = false;
-    for row in rows {
-        if row.oper_status != IfOperStatusUp {
-            continue;
-        }
-        if row.if_type == IF_TYPE_SOFTWARE_LOOPBACK || row.ip.is_loopback() {
-            continue;
-        }
-        if row.is_meta_tun || row.alias.eq_ignore_ascii_case(tun_device) {
-            continue;
-        }
-        if row.ip == Ipv4Addr::new(192, 168, 137, 1) && row.prefix_length == 24 {
-            return (true, "192.168.137.1".into());
-        }
-        let octets = row.ip.octets();
-        if octets[0] == 169
-            && octets[1] == 254
-            && is_wifi_or_virtual_ap(row.if_type, &row.description)
-        {
-            apipa_detected = true;
-        }
-    }
-    if apipa_detected {
-        (false, "169.254.x.x".into())
-    } else {
-        (false, String::new())
-    }
+    let (ready, ip, _) = evaluate_gateway_and_link_speed(rows, tun_device);
+    (ready, ip)
 }
 
-fn query_gateway_status(tun_device: &str) -> Result<(bool, String)> {
+fn query_gateway_and_link_speed(tun_device: &str) -> Result<(bool, String, Option<u64>)> {
     let mut raw_table: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
     // SAFETY: AF_INET requests the IPv4 unicast table; on success ownership transfers to UnicastTable.
     unsafe { GetUnicastIpAddressTable(AF_INET, &mut raw_table) }
@@ -228,7 +259,7 @@ fn query_gateway_status(tun_device: &str) -> Result<(bool, String)> {
         .map_err(|_| error("HOTSPOT_NETWORK", "无法查询本机 IPv4 网关地址表。"))?;
     let table = UnicastTable(raw_table);
     if table.0.is_null() {
-        return Ok((false, String::new()));
+        return Ok((false, String::new(), None));
     }
     // SAFETY: table.0 is a valid non-null MIB_UNICASTIPADDRESS_TABLE allocated by GetUnicastIpAddressTable
     // containing NumEntries contiguous MIB_UNICASTIPADDRESS_ROW entries starting at Table.
@@ -262,9 +293,16 @@ fn query_gateway_status(tun_device: &str) -> Result<(bool, String)> {
             alias: interface_text(&if_row.Alias),
             description: interface_text(&if_row.Description),
             is_meta_tun: is_meta_tunnel(&if_row, tun_device),
+            transmit_link_speed: if_row.TransmitLinkSpeed,
+            receive_link_speed: if_row.ReceiveLinkSpeed,
         });
     }
-    Ok(evaluate_gateway_rows(&rows, tun_device))
+    Ok(evaluate_gateway_and_link_speed(&rows, tun_device))
+}
+
+fn query_gateway_status(tun_device: &str) -> Result<(bool, String)> {
+    let (ready, ip, _) = query_gateway_and_link_speed(tun_device)?;
+    Ok((ready, ip))
 }
 
 fn adapter_row(name: &str) -> Result<Option<MIB_IF_ROW2>> {
@@ -464,21 +502,23 @@ impl Drop for ServiceHandle {
 }
 
 impl ServiceHandle {
-    fn open_icssvc() -> Result<Self> {
+    fn open_icssvc_with_access(access: u32) -> Result<Self> {
         // SAFETY: null machine and database select the local active service database.
         let manager = unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }
             .map(Self)
             .map_err(|_| error("HOTSPOT_SCM_OPEN", "无法连接 Windows 服务管理器。"))?;
         // SAFETY: manager is live and the service name is a static NUL-terminated string.
-        unsafe {
-            OpenServiceW(
-                manager.0,
-                w!("icssvc"),
-                SERVICE_QUERY_STATUS | SERVICE_STOP | SERVICE_START,
-            )
-        }
-        .map(Self)
-        .map_err(|_| error("HOTSPOT_SERVICE_OPEN", "无法打开移动热点服务。"))
+        unsafe { OpenServiceW(manager.0, w!("icssvc"), access) }
+            .map(Self)
+            .map_err(|_| error("HOTSPOT_SERVICE_OPEN", "无法打开移动热点服务。"))
+    }
+
+    fn open_icssvc() -> Result<Self> {
+        Self::open_icssvc_with_access(SERVICE_QUERY_STATUS | SERVICE_STOP | SERVICE_START)
+    }
+
+    fn open_icssvc_readonly() -> Result<Self> {
+        Self::open_icssvc_with_access(SERVICE_QUERY_STATUS)
     }
 
     fn state(&self) -> Result<SERVICE_STATUS_CURRENT_STATE> {
@@ -512,6 +552,10 @@ impl ServiceHandle {
     }
 }
 
+fn icssvc_stop_pending_message() -> &'static str {
+    "检测到 Windows 移动热点服务 (icssvc) 卡在停止挂起 (SERVICE_STOP_PENDING) 状态，无法启动或重置热点；该服务与系统网络服务共享 svchost 进程，严禁强杀 svchost.exe，请稍候等待系统释放或在必要时重启电脑后重试。"
+}
+
 fn restart_service(
     start_if_stopped: bool,
     mut query: impl FnMut() -> Result<SERVICE_STATUS_CURRENT_STATE>,
@@ -520,12 +564,14 @@ fn restart_service(
     mut wait_for_poll: impl FnMut() -> bool,
 ) -> Result<()> {
     let mut state = query()?;
-    let mut poll = || {
+    let mut poll = |current_state: SERVICE_STATUS_CURRENT_STATE| {
         if !wait_for_poll() {
-            return Err(error(
-                "HOTSPOT_SERVICE_TIMEOUT",
-                "等待移动热点服务切换状态超时。",
-            ));
+            let message = if current_state == SERVICE_STOP_PENDING {
+                icssvc_stop_pending_message()
+            } else {
+                "等待移动热点服务切换状态超时。"
+            };
+            return Err(error("HOTSPOT_SERVICE_TIMEOUT", message));
         }
         query()
     };
@@ -535,7 +581,7 @@ fn restart_service(
         }
     } else {
         while state == SERVICE_START_PENDING {
-            state = poll()?;
+            state = poll(state)?;
         }
         match state {
             SERVICE_RUNNING => stop()?,
@@ -548,14 +594,14 @@ fn restart_service(
             }
         }
         while state != SERVICE_STOPPED {
-            state = poll()?;
+            state = poll(state)?;
         }
     }
     start()?;
     loop {
-        match poll()? {
+        match poll(state)? {
             SERVICE_RUNNING => return Ok(()),
-            SERVICE_START_PENDING => {}
+            SERVICE_START_PENDING => state = SERVICE_START_PENDING,
             _ => {
                 return Err(error(
                     "HOTSPOT_SERVICE_START",
@@ -695,7 +741,7 @@ fn configure_adapter(luid: NET_LUID_LH) -> Result<GUID> {
                 .ok()
                 .map_err(|_| error("HOTSPOT_NETWORK", "无法创建仅限 TUN 的 on-link 默认路由。"))?;
         }
-        let mut server: Vec<u16> = "198.19.0.2".encode_utf16().chain(Some(0)).collect();
+        let mut server: Vec<u16> = HOTSPOT_TUN_DNS_PEER.encode_utf16().chain(Some(0)).collect();
         let dns = DNS_INTERFACE_SETTINGS {
             Version: DNS_INTERFACE_SETTINGS_VERSION1,
             Flags: u64::from(DNS_SETTING_NAMESERVER),
@@ -750,8 +796,8 @@ fn firewall(child: &Sidecar, remove: bool) -> Result<()> {
             native(CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER))?;
         let rules = native(policy.Rules())?;
         let steps = [
-            ("DNS-UDP", 17, 53, "198.19.0.1"),
-            ("DNS-TCP", 6, 53, "198.19.0.1"),
+            ("DNS-UDP", 17, 53, HOTSPOT_TUN_IP),
+            ("DNS-TCP", 6, 53, HOTSPOT_TUN_IP),
             (
                 "Proxy-TCP",
                 6,
@@ -823,6 +869,194 @@ fn firewall(child: &Sidecar, remove: bool) -> Result<()> {
         }
     }
 }
+fn band_name(band: TetheringWiFiBand) -> Option<&'static str> {
+    match band {
+        TetheringWiFiBand::Auto => Some("auto"),
+        TetheringWiFiBand::TwoPointFourGigahertz => Some("2.4ghz"),
+        TetheringWiFiBand::FiveGigahertz => Some("5ghz"),
+        TetheringWiFiBand::SixGigahertz => Some("6ghz"),
+        _ => None,
+    }
+}
+
+static BAND_5GHZ_CACHE: Mutex<Option<(Instant, Option<bool>)>> = Mutex::new(None);
+static EVENT_11004_CACHE: Mutex<Option<(Instant, Option<u32>)>> = Mutex::new(None);
+
+fn query_band_diagnostics(
+    source_guid: Option<&str>,
+    is_on: bool,
+) -> (Option<String>, Option<bool>) {
+    let mut active_band = None;
+    let mut band_5ghz_supported = None;
+    if let Ok(_apt) = Apartment::new() {
+        if let Some(guid) = source_guid
+            && let Ok(mgr) = manager(guid)
+            && let Ok(cfg) = mgr.GetCurrentAccessPointConfiguration()
+        {
+            band_5ghz_supported = cfg.IsBandSupported(TetheringWiFiBand::FiveGigahertz).ok();
+            if is_on {
+                active_band = cfg.Band().ok().and_then(band_name).map(str::to_owned);
+            }
+        }
+        if band_5ghz_supported.is_none() {
+            let cached = BAND_5GHZ_CACHE.lock().ok().and_then(|g| {
+                g.filter(|(t, _)| t.elapsed() < Duration::from_secs(60))
+                    .map(|(_, v)| v)
+            });
+            if let Some(val) = cached {
+                band_5ghz_supported = val;
+            } else {
+                let queried = NetworkInformation::GetInternetConnectionProfile()
+                    .ok()
+                    .and_then(|profile| {
+                        NetworkOperatorTetheringManager::CreateFromConnectionProfile(&profile).ok()
+                    })
+                    .and_then(|mgr| mgr.GetCurrentAccessPointConfiguration().ok())
+                    .and_then(|cfg| cfg.IsBandSupported(TetheringWiFiBand::FiveGigahertz).ok());
+                band_5ghz_supported = queried;
+                if let Ok(mut g) = BAND_5GHZ_CACHE.lock() {
+                    *g = Some((Instant::now(), queried));
+                }
+            }
+        }
+    }
+    (active_band, band_5ghz_supported)
+}
+
+fn query_recent_11004_count() -> Option<u32> {
+    if let Ok(g) = EVENT_11004_CACHE.lock()
+        && let Some((ts, val)) = *g
+        && ts.elapsed() < Duration::from_secs(15)
+    {
+        return val;
+    }
+    let val = read_wlan_11004_events_last_hour();
+    if let Ok(mut g) = EVENT_11004_CACHE.lock() {
+        *g = Some((Instant::now(), val));
+    }
+    val
+}
+
+fn read_wlan_11004_events_last_hour() -> Option<u32> {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+
+    type EvtQueryFn = unsafe extern "system" fn(isize, *const u16, *const u16, u32) -> isize;
+    type EvtNextFn = unsafe extern "system" fn(isize, u32, *mut isize, u32, u32, *mut u32) -> i32;
+    type EvtCloseFn = unsafe extern "system" fn(isize) -> i32;
+
+    struct EvtFns {
+        query: EvtQueryFn,
+        next: EvtNextFn,
+        close: EvtCloseFn,
+    }
+    static EVT_FNS: std::sync::OnceLock<Option<EvtFns>> = std::sync::OnceLock::new();
+    let fns = EVT_FNS
+        .get_or_init(|| {
+            let dll: Vec<u16> = "wevtapi.dll".encode_utf16().chain(Some(0)).collect();
+            // SAFETY: LOAD_LIBRARY_SEARCH_SYSTEM32 restricts lookup to System32; module stays loaded for process lifetime.
+            let module = unsafe {
+                LoadLibraryExW(
+                    dll.as_ptr(),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+            };
+            if module.is_null() {
+                return None;
+            }
+            // SAFETY: fixed ASCII symbol names in system wevtapi.dll match the documented Win32 EVT signatures.
+            unsafe {
+                let q = GetProcAddress(module, c"EvtQuery".as_ptr().cast())?;
+                let n = GetProcAddress(module, c"EvtNext".as_ptr().cast())?;
+                let c = GetProcAddress(module, c"EvtClose".as_ptr().cast())?;
+                Some(EvtFns {
+                    query: std::mem::transmute::<unsafe extern "system" fn() -> isize, EvtQueryFn>(
+                        q,
+                    ),
+                    next: std::mem::transmute::<unsafe extern "system" fn() -> isize, EvtNextFn>(n),
+                    close: std::mem::transmute::<unsafe extern "system" fn() -> isize, EvtCloseFn>(
+                        c,
+                    ),
+                })
+            }
+        })
+        .as_ref()?;
+
+    struct EvtHandle {
+        handle: isize,
+        close: EvtCloseFn,
+    }
+    impl Drop for EvtHandle {
+        fn drop(&mut self) {
+            if self.handle != 0 {
+                // SAFETY: handle was returned by EvtQuery/EvtNext and is closed exactly once.
+                unsafe {
+                    (self.close)(self.handle);
+                }
+            }
+        }
+    }
+
+    const EVT_QUERY_CHANNEL_PATH: u32 = 0x1;
+    const EVT_QUERY_REVERSE_DIRECTION: u32 = 0x200;
+    let channel: Vec<u16> = "Microsoft-Windows-WLAN-AutoConfig/Operational"
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let xpath: Vec<u16> =
+        "*[System[(EventID=11004) and TimeCreated[timediff(@SystemTime) <= 3600000]]]"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+    // SAFETY: channel and xpath are NUL-terminated UTF-16 strings; session 0 queries the local log read-only.
+    let q_handle = unsafe {
+        (fns.query)(
+            0,
+            channel.as_ptr(),
+            xpath.as_ptr(),
+            EVT_QUERY_CHANNEL_PATH | EVT_QUERY_REVERSE_DIRECTION,
+        )
+    };
+    if q_handle == 0 {
+        return None;
+    }
+    let query_guard = EvtHandle {
+        handle: q_handle,
+        close: fns.close,
+    };
+
+    let mut total = 0_u32;
+    let mut batch = [0_isize; 32];
+    while total < 256 {
+        let mut returned = 0_u32;
+        // SAFETY: batch is writable for 32 isize event handles and returned is a writable u32.
+        let ok = unsafe {
+            (fns.next)(
+                query_guard.handle,
+                batch.len() as u32,
+                batch.as_mut_ptr(),
+                200,
+                0,
+                &mut returned,
+            )
+        };
+        if ok == 0 || returned == 0 {
+            break;
+        }
+        let count = (returned as usize).min(batch.len());
+        for &event_handle in &batch[..count] {
+            let _ev = EvtHandle {
+                handle: event_handle,
+                close: fns.close,
+            };
+            total = total.saturating_add(1);
+        }
+    }
+    Some(total.min(256))
+}
+
 impl HotspotSystem for NativeHotspot {
     fn is_admin(&self) -> bool {
         win32::is_elevated()
@@ -991,6 +1225,40 @@ impl HotspotSystem for NativeHotspot {
     fn gateway_status(&self, tun_device: &str) -> Result<(bool, String)> {
         query_gateway_status(tun_device)
     }
+    fn check_icssvc_ready(&self) -> Result<()> {
+        let Ok(service) = ServiceHandle::open_icssvc_readonly() else {
+            return Ok(());
+        };
+        if service.state().ok() == Some(SERVICE_STOP_PENDING) {
+            return Err(error(
+                "HOTSPOT_ICSSVC_STOP_PENDING",
+                icssvc_stop_pending_message(),
+            ));
+        }
+        Ok(())
+    }
+    fn diagnostics(
+        &self,
+        source_guid: Option<&str>,
+        tun_device: &str,
+        is_on: bool,
+    ) -> HotspotDiagnostics {
+        let link_speed_mbps = if is_on {
+            query_gateway_and_link_speed(tun_device)
+                .ok()
+                .and_then(|(_, _, speed)| speed)
+        } else {
+            None
+        };
+        let (active_band, band_5ghz_supported) = query_band_diagnostics(source_guid, is_on);
+        let recent_11004_count = query_recent_11004_count();
+        HotspotDiagnostics {
+            link_speed_mbps,
+            active_band,
+            band_5ghz_supported,
+            recent_11004_count,
+        }
+    }
     fn restart_icssvc(&self, timeout: Duration) -> Result<()> {
         let service = ServiceHandle::open_icssvc()?;
         let deadline = Instant::now() + timeout;
@@ -1103,7 +1371,10 @@ mod tests {
     #[test]
     fn icssvc_timeout_stops_polling_without_reissuing_commands() {
         let (result, commands) = simulate_icssvc(&[SERVICE_RUNNING, SERVICE_STOP_PENDING]);
-        assert_eq!(result.unwrap_err().code, "HOTSPOT_SERVICE_TIMEOUT");
+        let err = result.unwrap_err();
+        assert_eq!(err.code, "HOTSPOT_SERVICE_TIMEOUT");
+        assert!(err.message.contains("SERVICE_STOP_PENDING"));
+        assert!(err.message.contains("svchost"));
         assert_eq!(commands, [1, 0]);
         let (result, commands) =
             simulate_icssvc(&[SERVICE_RUNNING, SERVICE_STOPPED, SERVICE_START_PENDING]);
@@ -1545,6 +1816,8 @@ mod tests {
             alias: alias.into(),
             description: description.into(),
             is_meta_tun,
+            transmit_link_speed: 0,
+            receive_link_speed: 0,
         };
 
         // 192.168.137.1/24 on Up Wi-Fi Direct virtual adapter => ready
@@ -1559,7 +1832,7 @@ mod tests {
                 false,
             ),
             make_row(
-                [198, 19, 0, 1],
+                [198, 18, 0, 1],
                 30,
                 IF_TYPE_PROP_VIRTUAL,
                 IfOperStatusUp,
@@ -1654,6 +1927,28 @@ mod tests {
         assert_eq!(
             evaluate_gateway_rows(&unrelated_apipa, "HotspotTUN"),
             (false, String::new())
+        );
+
+        let mut fast_ap = make_row(
+            [192, 168, 137, 1],
+            24,
+            IF_TYPE_IEEE80211,
+            IfOperStatusUp,
+            "Wi-Fi Direct",
+            "Microsoft Wi-Fi Direct Virtual Adapter",
+            false,
+        );
+        fast_ap.transmit_link_speed = 866_000_000;
+        fast_ap.receive_link_speed = 433_000_000;
+        assert_eq!(
+            evaluate_gateway_and_link_speed(&[fast_ap.clone()], "HotspotTUN"),
+            (true, "192.168.137.1".into(), Some(866))
+        );
+        fast_ap.transmit_link_speed = u64::MAX;
+        fast_ap.receive_link_speed = 0;
+        assert_eq!(
+            evaluate_gateway_and_link_speed(&[fast_ap], "HotspotTUN"),
+            (true, "192.168.137.1".into(), None)
         );
     }
 }

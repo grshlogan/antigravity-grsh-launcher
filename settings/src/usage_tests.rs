@@ -392,8 +392,8 @@ fn seed_cli_snapshot(
 }
 
 #[test]
-fn actions_count_is_64_and_readonly_actions_skip_control_lock() {
-    assert_eq!(ACTIONS.len(), 64);
+fn actions_count_is_65_and_readonly_actions_skip_control_lock() {
+    assert_eq!(ACTIONS.len(), 65);
     assert_eq!(ACTIONS[33], "SetHotspotMode");
     assert_eq!(ACTIONS[34], "ResetHotspot");
     assert_eq!(ACTIONS[35], "GetUsageDashboard");
@@ -416,6 +416,7 @@ fn actions_count_is_64_and_readonly_actions_skip_control_lock() {
     assert_eq!(ACTIONS[61], "ImportRuntimeComponent");
     assert_eq!(ACTIONS[62], "VerifyRuntimeComponents");
     assert_eq!(ACTIONS[63], "GetCliIntegration");
+    assert_eq!(ACTIONS[64], "DeleteUsageQuotaSnapshot");
 
     let (dir, _) = setup_root();
     // Removed manual entry must return ACTION_UNKNOWN even when unlocked.
@@ -482,6 +483,7 @@ fn actions_count_is_64_and_readonly_actions_skip_control_lock() {
             json!({"session_id": "s-1"}),
         ),
         ("ResetUsageLedger", json!({"confirm": "RESET_USAGE_LEDGER"})),
+        ("DeleteUsageQuotaSnapshot", json!({"id": "snap-1"})),
         (
             "SetUsageQuotaSoloClaimed",
             json!({"snapshot_id": "q-1", "solo_claimed": true}),
@@ -6268,6 +6270,8 @@ fn v16_probe_fingerprint_mismatch_canary_cache_and_auto_probe_guards() {
     let verified1 = cache1["verified_at_ms"].as_u64().unwrap();
     assert_eq!(cache1["app_port"], free_ports[1]);
     assert_eq!(cache1["core_pid"], _guard.child.process.pid);
+    assert!(cache1["agy_size"].as_u64().is_some());
+    assert!(cache1["agy_mtime_ms"].as_u64().is_some());
 
     let status1 = load_auto_probe_status(root, &state_dir).unwrap();
     assert_eq!(status1.last_result, "ok");
@@ -7582,4 +7586,127 @@ fn r03_f04_close_active_closes_active_bounded_solo_window_and_validates_bounds()
     );
     assert!(!invalid_close.ok);
     assert_eq!(invalid_close.error.unwrap().code, "CONFIG_INVALID");
+}
+
+#[test]
+fn b08_delete_usage_quota_snapshot_removes_only_target_and_handles_not_found() {
+    let (dir, _) = setup_root();
+    let root = dir.path();
+    let mut s = Settings::default();
+    s.usage.accounts = vec![UsageAccount {
+        id: "ultra-main".into(),
+        label: "Ultra Main".into(),
+        tier: "ultra".into(),
+        is_family_pool: true,
+        share_budget_pct: 50.0,
+        auto_match_fingerprint: String::new(),
+        manual_weekly_pool_usd: None,
+    }];
+    fs::write(
+        root.join("config.toml"),
+        toml::to_string_pretty(&s).unwrap(),
+    )
+    .unwrap();
+
+    let state_dir = root.join("data/usage");
+    fs::create_dir_all(&state_dir).unwrap();
+    let ledger_path = state_dir.join("usage-ledger.json");
+    let now = io::now_ms();
+    let mut ledger = UsageLedgerFile::default();
+    ledger.quota_snapshots.push(UsageQuotaSnapshot {
+        id: "snap-keep".into(),
+        account_id: "ultra-main".into(),
+        bucket: "gemini".into(),
+        window: "5h".into(),
+        remaining_pct: 90.0,
+        reset_time_iso: None,
+        recorded_at_ms: now - 600_000,
+        source: "cli".into(),
+        last_seen_at_ms: Some(now - 600_000),
+    });
+    ledger.quota_snapshots.push(UsageQuotaSnapshot {
+        id: "snap-del".into(),
+        account_id: "ultra-main".into(),
+        bucket: "gemini".into(),
+        window: "5h".into(),
+        remaining_pct: 98.83,
+        reset_time_iso: None,
+        recorded_at_ms: now - 60_000,
+        source: "cli".into(),
+        last_seen_at_ms: Some(now - 60_000),
+    });
+    ledger
+        .snapshot_baselines
+        .insert("snap-keep".into(), SnapshotBaseline::default());
+    ledger
+        .snapshot_baselines
+        .insert("snap-del".into(), SnapshotBaseline::default());
+    ledger.solo_claimed_snapshot_ids = vec!["snap-keep".into(), "snap-del".into()];
+    ledger
+        .session_accounts
+        .insert("sess-keep".into(), "ultra-main".into());
+    save_ledger_file(root, &ledger_path, &mut ledger).unwrap();
+
+    // Validation errors: empty id, unknown field, missing id.
+    let empty_id = execute_action(root, "DeleteUsageQuotaSnapshot", json!({"id": "   "}));
+    assert!(!empty_id.ok);
+    assert_eq!(empty_id.error.unwrap().code, "CONFIG_INVALID");
+
+    let extra_field = execute_action(
+        root,
+        "DeleteUsageQuotaSnapshot",
+        json!({"id": "snap-del", "extra": true}),
+    );
+    assert!(!extra_field.ok);
+    assert_eq!(extra_field.error.unwrap().code, "INPUT_JSON");
+
+    let missing = execute_action(root, "DeleteUsageQuotaSnapshot", json!({"id": "no-such"}));
+    assert!(!missing.ok);
+    assert_eq!(missing.error.unwrap().code, "USAGE_SNAPSHOT_NOT_FOUND");
+
+    // Happy path: deletes only snap-del and its baseline + solo claim.
+    let ok_del = execute_action(root, "DeleteUsageQuotaSnapshot", json!({"id": "snap-del"}));
+    assert!(ok_del.ok, "{:?}", ok_del.error);
+    let data = ok_del.data.unwrap();
+    assert_eq!(data["deleted_id"], "snap-del");
+    assert_eq!(data["account_id"], "ultra-main");
+    assert_eq!(data["bucket"], "gemini");
+    assert_eq!(data["window"], "5h");
+    assert_eq!(data["baseline_removed"], true);
+    assert_eq!(data["solo_claim_removed"], true);
+    assert_eq!(data["remaining_snapshots"], 1);
+    assert_eq!(
+        data["ledger"]["quota_snapshots"].as_array().unwrap().len(),
+        1
+    );
+
+    let persisted = load_ledger_file(root, &ledger_path).unwrap();
+    assert_eq!(persisted.quota_snapshots.len(), 1);
+    assert_eq!(persisted.quota_snapshots[0].id, "snap-keep");
+    assert!(persisted.snapshot_baselines.contains_key("snap-keep"));
+    assert!(!persisted.snapshot_baselines.contains_key("snap-del"));
+    assert_eq!(persisted.solo_claimed_snapshot_ids, vec!["snap-keep"]);
+    assert_eq!(
+        persisted
+            .session_accounts
+            .get("sess-keep")
+            .map(String::as_str),
+        Some("ultra-main")
+    );
+
+    // Repeating deletion fails cleanly with USAGE_SNAPSHOT_NOT_FOUND.
+    let second = execute_action(root, "DeleteUsageQuotaSnapshot", json!({"id": "snap-del"}));
+    assert!(!second.ok);
+    assert_eq!(second.error.unwrap().code, "USAGE_SNAPSHOT_NOT_FOUND");
+
+    // Disabled usage module fails closed with MODULE_DISABLED.
+    s.modules.usage = false;
+    fs::write(
+        root.join("config.toml"),
+        toml::to_string_pretty(&s).unwrap(),
+    )
+    .unwrap();
+    let disabled = execute_action(root, "DeleteUsageQuotaSnapshot", json!({"id": "snap-keep"}));
+    assert!(!disabled.ok);
+    assert_eq!(disabled.error.unwrap().code, "MODULE_DISABLED");
 }
