@@ -4,9 +4,11 @@ pub mod cli_shim;
 mod config;
 pub mod control;
 mod integrity;
+pub mod portable_shell;
 mod profile;
 mod proxy;
 pub use proxy::*;
+pub mod ui_prefs;
 pub mod update;
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -14,6 +16,7 @@ mod win32;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod win32_hotspot;
+pub mod workspace_init;
 pub use profile::*;
 mod route;
 mod store;
@@ -23,6 +26,7 @@ pub use integrity::*;
 pub use route::*;
 use serde::{Deserialize, Serialize};
 pub use store::*;
+pub use ui_prefs::*;
 pub use usage_ledger::*;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

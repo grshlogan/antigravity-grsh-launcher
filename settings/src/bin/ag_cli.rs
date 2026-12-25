@@ -20,6 +20,33 @@ fn main() {
         return;
     }
 
+    if parsed.init {
+        let target = match parsed.root_override {
+            Some(explicit) => explicit,
+            None => match std::env::current_dir() {
+                Ok(dir) => dir,
+                Err(err) => {
+                    eprintln!("[INIT_UNSAFE_DIR] 无法读取当前目录：{err}");
+                    std::process::exit(2);
+                }
+            },
+        };
+        let opts = ag_settings::workspace_init::InitWorkspaceOptions::default();
+        match ag_settings::workspace_init::initialize_workspace(&target, opts) {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+                );
+                return;
+            }
+            Err(err) => {
+                eprintln!("[{}] {}", err.code, err.message);
+                std::process::exit(2);
+            }
+        }
+    }
+
     let root = match cli_shim::resolve_launcher_root(parsed.root_override.as_deref(), None) {
         Ok(r) => r,
         Err(err) => {

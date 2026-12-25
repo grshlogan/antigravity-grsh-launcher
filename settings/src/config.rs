@@ -30,7 +30,9 @@ section!(Portable {
     force_file_token_storage: bool = true,
     preserve_dev_toolchains: bool = true,
     inherit_git_config: bool = false,
-    cli_force_auth_code: bool = true
+    cli_force_auth_code: bool = true,
+    restore_shell_host_home: bool = false,
+    host_dir_links: Vec<String> = Vec::new()
 });
 section!(Modules {
     app: bool = true,
@@ -221,6 +223,7 @@ pub struct Settings {
     pub usage: Usage,
     pub update: Update,
     pub bootstrap: Bootstrap,
+    pub ui: crate::UiPreferences,
     pub routes: Vec<RouteBinding>,
 }
 impl Default for Settings {
@@ -240,6 +243,7 @@ impl Default for Settings {
             usage: Usage::default(),
             update: Update::default(),
             bootstrap: Bootstrap::default(),
+            ui: crate::UiPreferences::default(),
             routes: Vec::new(),
         }
     }
@@ -932,6 +936,8 @@ impl Settings {
                 "组件拉取代理地址须为空或合法的 http/https/socks5/socks5h URL。",
             ));
         }
+        self.ui.validate()?;
+        crate::portable_shell::validate_host_dir_links(&self.portable.host_dir_links)?;
         for price in &self.usage.pricing_overrides {
             if !safe_string(&price.model_pattern)
                 || price.model_pattern.chars().count() > 128

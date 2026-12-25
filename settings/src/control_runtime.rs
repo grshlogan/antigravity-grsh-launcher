@@ -344,6 +344,9 @@ impl Context {
         if active && let Ok(new) = &requested {
             effective.modules = new.settings.modules.clone();
             effective.portable.cli_force_auth_code = new.settings.portable.cli_force_auth_code;
+            effective.portable.restore_shell_host_home =
+                new.settings.portable.restore_shell_host_home;
+            effective.portable.host_dir_links = new.settings.portable.host_dir_links.clone();
             effective.monitor = new.settings.monitor.clone();
             effective.lifecycle = new.settings.lifecycle.clone();
             effective.integrity = new.settings.integrity.clone();
@@ -355,6 +358,7 @@ impl Context {
             effective.usage = new.settings.usage.clone();
             effective.update = new.settings.update.clone();
             effective.bootstrap = new.settings.bootstrap.clone();
+            effective.ui = new.settings.ui.clone();
         }
         let settings_error = requested.as_ref().err().cloned();
         Ok(Self {
@@ -431,72 +435,27 @@ impl Context {
             })?;
             crate::profile::reject_reparse(&self.root, &dir)?;
         }
+        crate::portable_shell::sync_shell_host_home_profiles(
+            Some(&self.root),
+            &home,
+            self.effective.portable.restore_shell_host_home,
+        )?;
+        let _ = crate::portable_shell::sync_host_dir_links(
+            Some(&self.root),
+            &home,
+            &self.effective.portable.host_dir_links,
+            None,
+        )?;
         Ok(Some(home))
     }
     pub(crate) fn portable_env_vars(&self) -> Result<Vec<(String, String)>> {
         let Some(home) = self.portable_home_dir()? else {
             return Ok(Vec::new());
         };
-        let home_str = home.to_string_lossy().into_owned();
-        let appdata = home
-            .join("AppData")
-            .join("Roaming")
-            .to_string_lossy()
-            .into_owned();
-        let localappdata = home
-            .join("AppData")
-            .join("Local")
-            .to_string_lossy()
-            .into_owned();
-        let desktop_host_dir = home
-            .join(".agy-desktop-host")
-            .to_string_lossy()
-            .into_owned();
-        let mut vars = vec![
-            ("USERPROFILE".into(), home_str.clone()),
-            ("HOME".into(), home_str),
-            ("APPDATA".into(), appdata),
-            ("LOCALAPPDATA".into(), localappdata),
-            ("AGY_DESKTOP_HOST_DIR".into(), desktop_host_dir),
-        ];
-        if self.effective.portable.force_file_token_storage {
-            vars.push(("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "true".into()));
-        }
-        let host_profile = std::env::var_os("USERPROFILE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-        if self.effective.portable.preserve_dev_toolchains {
-            if let Some(cargo) = std::env::var_os("CARGO_HOME").filter(|v| !v.is_empty()) {
-                vars.push(("CARGO_HOME".into(), cargo.to_string_lossy().into_owned()));
-            } else if let Some(ref hp) = host_profile {
-                vars.push((
-                    "CARGO_HOME".into(),
-                    hp.join(".cargo").to_string_lossy().into_owned(),
-                ));
-            }
-            if let Some(rustup) = std::env::var_os("RUSTUP_HOME").filter(|v| !v.is_empty()) {
-                vars.push(("RUSTUP_HOME".into(), rustup.to_string_lossy().into_owned()));
-            } else if let Some(ref hp) = host_profile {
-                vars.push((
-                    "RUSTUP_HOME".into(),
-                    hp.join(".rustup").to_string_lossy().into_owned(),
-                ));
-            }
-        }
-        if self.effective.portable.inherit_git_config {
-            if let Some(cfg) = std::env::var_os("GIT_CONFIG_GLOBAL").filter(|v| !v.is_empty()) {
-                vars.push((
-                    "GIT_CONFIG_GLOBAL".into(),
-                    cfg.to_string_lossy().into_owned(),
-                ));
-            } else if let Some(ref hp) = host_profile {
-                vars.push((
-                    "GIT_CONFIG_GLOBAL".into(),
-                    hp.join(".gitconfig").to_string_lossy().into_owned(),
-                ));
-            }
-        }
-        Ok(vars)
+        Ok(crate::portable_shell::build_portable_env_vars(
+            &home,
+            &self.effective,
+        ))
     }
     pub fn local(&self, name: &str) -> Result<PathBuf> {
         owned_path(&self.root, &format!(".local/{name}"))

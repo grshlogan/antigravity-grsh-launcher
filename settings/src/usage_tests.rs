@@ -393,7 +393,7 @@ fn seed_cli_snapshot(
 
 #[test]
 fn actions_count_is_65_and_readonly_actions_skip_control_lock() {
-    assert_eq!(ACTIONS.len(), 65);
+    assert_eq!(ACTIONS.len(), 67);
     assert_eq!(ACTIONS[33], "SetHotspotMode");
     assert_eq!(ACTIONS[34], "ResetHotspot");
     assert_eq!(ACTIONS[35], "GetUsageDashboard");
@@ -417,6 +417,8 @@ fn actions_count_is_65_and_readonly_actions_skip_control_lock() {
     assert_eq!(ACTIONS[62], "VerifyRuntimeComponents");
     assert_eq!(ACTIONS[63], "GetCliIntegration");
     assert_eq!(ACTIONS[64], "DeleteUsageQuotaSnapshot");
+    assert_eq!(ACTIONS[65], "SaveUiPreferences");
+    assert_eq!(ACTIONS[66], "InitializeWorkspace");
 
     let (dir, _) = setup_root();
     // Removed manual entry must return ACTION_UNKNOWN even when unlocked.

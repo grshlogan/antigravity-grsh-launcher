@@ -363,13 +363,16 @@ fn shipped_example_matches_typed_defaults() {
     assert_eq!(settings.hotspot.normal_dns, "223.5.5.5");
     assert_eq!(settings.paths.cli, "runtime/cli/agy.exe");
     assert!(settings.portable.enabled);
+    assert!(settings.portable.restore_shell_host_home);
     assert!(!settings.modules.hotspot);
     assert!(!settings.modules.firefox);
     assert!(settings.modules.langpack);
     assert!(settings.modules.usage);
     let mut expected = ag_settings::Settings::default();
     assert!(!expected.portable.enabled);
+    assert!(!expected.portable.restore_shell_host_home);
     expected.portable.enabled = true;
+    expected.portable.restore_shell_host_home = true;
     assert_eq!(settings, expected);
 }
 
