@@ -695,8 +695,9 @@ mod settings_contract_tests {
             assert_eq!(res["error"]["code"], expected_code);
         }
 
-        assert_eq!(ACTIONS.len(), 64);
+        assert_eq!(ACTIONS.len(), 65);
         assert!(!ACTIONS.contains(&"RecordUsageQuotaSnapshot"));
+        assert!(ACTIONS.contains(&"DeleteUsageQuotaSnapshot"));
         assert!(ACTIONS.contains(&"GetCliIntegration"));
         assert!(ACTIONS.contains(&"SetUsageSoloWindow"));
         assert!(ACTIONS.contains(&"RunAutoUsageQuotaProbe"));
