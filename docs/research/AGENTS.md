@@ -18,3 +18,4 @@ Record source URL, tag/commit, acquisition UTC timestamp, archive hash, safe-ext
 - [soft-router-and-tun-routing.md](soft-router-and-tun-routing.md): `hypothesis` community reference on soft-router and local TUN rule structures.
 - [cache-keepalive-audit.md](cache-keepalive-audit.md): Strictly read-only static audit of five cache-keepalive reference repositories.
 - [portable-home-analysis.md](portable-home-analysis.md): Desktop and CLI path/credential resolution analysis for portable home isolation.
+- [perf-memory-and-ecosystem-audit.md](perf-memory-and-ecosystem-audit.md): `v0.8.1` live performance/memory bottleneck audit, read-only `Ray-lea/Argus` (`AGPL-3.0`) and `xy-tuoren/agy-family` (`MIT`) audits, Rust/GPUI/Node optimization notes, and empirical `Pro` quota calibration.

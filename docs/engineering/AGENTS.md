@@ -35,4 +35,16 @@ Changes to control boundaries must cover wrong PIDs, unrecorded processes, port 
 
 Complete formatting, unit tests, static analysis, and builds before checking live behavior as required by the task. Documentation-only edits do not require restarting live apps; run targeted checks matching the affected logic. Without a defined performance target, do not publish unmeasured latency or throughput claims.
 
+### Performance, Memory, and Reference-Audit Gates
+
+To prevent incremental-diff blind spots and silent resource bloat between releases (see [perf-memory-and-ecosystem-audit.md](../research/perf-memory-and-ecosystem-audit.md)):
+
+1. **Real-scale resource baseline gate**: Before tagging a release, measure and record idle/peak RSS (panel and Node helper), thread count, `.exe` size, idle CPU, and hot-path latency against a representative multi-hundred-session fixture (not just tiny unit-test samples). Flag material regressions for review before release.
+2. **Periodic non-diff hygiene rounds**: Every one to two minor releases, schedule a dedicated audit pass focused on existing RAM, thread, timer, I/O, and god-file growth rather than relying solely on per-Block diff reviews.
+3. **Coding & design pre-checks**:
+   - Before reusing an existing loader/status helper inside `render()`, periodic timers, or `finish_action()`, verify whether it triggers full-table reads, repeated `JSON.parse`, or system-wide process scans.
+   - Before wrapping large external assets/APIs (fonts, GPU textures, SQLite, Win32 handles), inspect upstream ownership/copy semantics (e.g., avoid pinning duplicate buffers behind `OnceLock` when DirectWrite copies bytes).
+   - Before building a major new subsystem, perform a brief read-only benchmark survey of 1–2 mature open-source references while respecting license boundaries.
+4. **Lightweight self-observability**: Prefer low-overhead runtime diagnostics (Rust live heap vs native/GPU commit gap, helper RSS, thread count) so resource creep surfaces early without relying on manual Task Manager checks.
+
 See [build-and-verify.md](build-and-verify.md) for commands and [troubleshooting.md](../runbooks/troubleshooting.md) for known pitfalls.

@@ -64,8 +64,13 @@ Informed by [portable-home-analysis.md](../research/portable-home-analysis.md), 
 
 ## 5. Planned Next Milestone: `v0.8.2+` Backlog (`planned`)
 
+Informed by [perf-memory-and-ecosystem-audit.md](../research/perf-memory-and-ecosystem-audit.md):
+
 1. **`A001-Review-R04` non-blocking follow-ups**: Fix `R04-F01` (non-UTC+8 Solo Window modal preset/edit prefill timezone symmetry) and `R04-N01`–`R04-N03` polish items.
-2. **Guided host-to-portable `.gemini` copy-only wizard**: Strict idle-process/WAL gate, credential-excluding allowlist copy (host untouched as rollback), SHA-256 + SQLite integrity check, and atomic `[portable].enabled` switch.
+2. **Performance, memory & rendering overhaul (`P0`–`P2`)**: Drop duplicate `OnceLock` font buffer (`gui/src/assets.rs`) and evaluate external/system fonts (`~140.6 MiB` private font RAM); fix `langpack-host.mjs` / `script/usage/index.mjs` 5 s triple full-DB reload (persistent `DatabaseSync`, metadata-only fast path, `walMtimeMs + walSize` cache key, single-session SQL aggregates, throttled `overlay.js`); deduplicate `control.rs` triple `win32::processes()` / `listeners()` / `/proxies` scans; replace `80 ms` `_poller` with event wakeup and pause hidden timers; cache derived data & isolate hover/TTL `Entity` views in `usage_charts.rs` with batched `PathBuilder`, `canvas` heatmap/trend bars, and `icon_assets!`. Evaluate `gpui-kit 1.1.0+` (`gpui 0.3.0`) migration as a separate isolated milestone.
+3. **Native event-driven hooks & optional `agy-family` companion**: Keep `agy-family` strictly optional and external (never mandatory or bundled). Add native launcher-owned `Stop`/`PreInvocation` hooks + single-row coalescing `pending` queue + `statusLine` passive capture to replace blind `5 min` polling; add read-only companion detection, double-probe warning, migration-wizard hook exclusions, optional loopback HTTP/`mixed` proxy listener evaluation, and an optional visualization card when `agy-family` is installed.
+4. **Usage calibration, maintenance & UI/cold-start items**: Evaluate calibrating `Pro` default weekly reference (`~$133–$139` observed on `gemini-4-helium` vs `$400` default) and add single-snapshot deletion by ID, alongside empty-folder cold-start onboarding, fixed `550K` context chart baseline, `[ui]` `config.toml` preference persistence, portable host-shell restoration, and Hotspot MTU/DNS/cleanup fixes.
+5. **Guided host-to-portable `.gemini` copy-only wizard**: Strict idle-process/WAL gate, credential-excluding allowlist copy (host untouched as rollback), SHA-256 + SQLite integrity check, and atomic `[portable].enabled` switch.
 
 ### Stop Conditions
 
