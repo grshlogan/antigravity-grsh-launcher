@@ -622,3 +622,24 @@ fn cli_auth_code_guard_rules_and_live_login_injection() {
         tmp_home.path()
     ));
 }
+
+#[test]
+fn r04_n03_check_cli_environment_preserves_distinct_path_invalid_reasons() {
+    let dir = init_pure_cli_root();
+    let empty = cli_shim::check_cli_environment(dir.path(), Some(std::path::Path::new("   ")));
+    assert_eq!(empty["ok"], false);
+    assert_eq!(empty["error_code"], "PATH_INVALID");
+    let empty_msg = empty["error_message"].as_str().unwrap();
+
+    let ctrl = cli_shim::check_cli_environment(dir.path(), Some(std::path::Path::new("bad\nhome")));
+    assert_eq!(ctrl["ok"], false);
+    assert_eq!(ctrl["error_code"], "PATH_INVALID");
+    let ctrl_msg = ctrl["error_message"].as_str().unwrap();
+
+    assert_ne!(
+        empty_msg, ctrl_msg,
+        "distinct PATH_INVALID causes must surface distinct messages"
+    );
+    assert!(empty_msg.contains("不能为空"), "empty_msg={empty_msg}");
+    assert!(ctrl_msg.contains("控制字符"), "ctrl_msg={ctrl_msg}");
+}

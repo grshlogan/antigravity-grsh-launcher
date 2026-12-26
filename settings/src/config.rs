@@ -30,7 +30,9 @@ section!(Portable {
     force_file_token_storage: bool = true,
     preserve_dev_toolchains: bool = true,
     inherit_git_config: bool = false,
-    cli_force_auth_code: bool = true
+    cli_force_auth_code: bool = true,
+    restore_shell_host_home: bool = false,
+    host_dir_links: Vec<String> = Vec::new()
 });
 section!(Modules {
     app: bool = true,
@@ -221,6 +223,7 @@ pub struct Settings {
     pub usage: Usage,
     pub update: Update,
     pub bootstrap: Bootstrap,
+    pub ui: crate::UiPreferences,
     pub routes: Vec<RouteBinding>,
 }
 impl Default for Settings {
@@ -240,6 +243,7 @@ impl Default for Settings {
             usage: Usage::default(),
             update: Update::default(),
             bootstrap: Bootstrap::default(),
+            ui: crate::UiPreferences::default(),
             routes: Vec::new(),
         }
     }
@@ -550,6 +554,24 @@ fn is_dns_uri_suffix(suffix: &str) -> bool {
     true
 }
 
+// Cross-platform SSOT for the controlled hotspot sidecar TUN/DNS endpoints.
+// Mihomo v1.19.34 ignores `tun.inet4-address` (`RawTun.Inet4Address` is commented out in
+// config/config.go) and derives `general.Tun.Inet4Address` as `<fake-ip-range addr>/30`
+// (defaulting to `198.18.0.1/16` -> `198.18.0.1/30` in both proxy and normal/redir-host modes).
+// `component/fakeip/pool.go` (`New`) sets `gateway = hostAddr.Next()` (198.18.0.1),
+// `first = gateway.Next().Next().Next()` (198.18.0.4), and `offset = first.Prev()` (198.18.0.3),
+// so the entire `/30` (`198.18.0.0..=198.18.0.3`) is reserved and never allocated as fake-ip.
+pub(crate) const HOTSPOT_TUN_IPV4: std::net::Ipv4Addr = std::net::Ipv4Addr::new(198, 18, 0, 1);
+pub(crate) const HOTSPOT_TUN_DNS_PEER_IPV4: std::net::Ipv4Addr =
+    std::net::Ipv4Addr::new(198, 18, 0, 2);
+pub(crate) const HOTSPOT_TUN_IP: &str = "198.18.0.1";
+pub(crate) const HOTSPOT_TUN_CIDR: &str = "198.18.0.1/30";
+pub(crate) const HOTSPOT_TUN_DNS_PEER: &str = "198.18.0.2";
+pub(crate) const HOTSPOT_FAKE_IP_RANGE: &str = "198.18.0.1/16";
+#[cfg(test)]
+pub(crate) const HOTSPOT_FAKE_IP_FIRST: std::net::Ipv4Addr = std::net::Ipv4Addr::new(198, 18, 0, 4);
+pub(crate) const HOTSPOT_TUN_MTU: u16 = 1500;
+
 fn is_dns_authority(authority: &str, uri: bool) -> bool {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -563,7 +585,7 @@ fn is_dns_authority(authority: &str, uri: bool) -> bool {
         return false;
     }
     // Reject the sidecar's own endpoints, including IPv4-mapped IPv6 literals.
-    let allowed = |ip: Ipv4Addr| !matches!(ip.octets(), [198, 19, 0, 1 | 2]);
+    let allowed = |ip: Ipv4Addr| ip != HOTSPOT_TUN_IPV4 && ip != HOTSPOT_TUN_DNS_PEER_IPV4;
     if let Ok(ip) = host.parse::<Ipv4Addr>() {
         return allowed(ip);
     }
@@ -932,6 +954,8 @@ impl Settings {
                 "组件拉取代理地址须为空或合法的 http/https/socks5/socks5h URL。",
             ));
         }
+        self.ui.validate()?;
+        crate::portable_shell::validate_host_dir_links(&self.portable.host_dir_links)?;
         for price in &self.usage.pricing_overrides {
             if !safe_string(&price.model_pattern)
                 || price.model_pattern.chars().count() > 128

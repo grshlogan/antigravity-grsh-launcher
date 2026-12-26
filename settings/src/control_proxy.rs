@@ -2,7 +2,6 @@ use super::{
     io::FileBackup,
     runtime::{Context, Kind},
 };
-use crate::win32;
 use crate::{ConfigError, ProxyProfile, Result, RouteBinding, checked_proxy, owned_path};
 use serde_json::{Value, json};
 use std::fs;
@@ -42,8 +41,11 @@ impl Context {
     }
     pub fn proxy_profiles(&self) -> Value {
         let active = self
-            .recorded(Kind::Core, &win32::processes().unwrap_or_default())
+            .recorded_by_pid(Kind::Core)
             .and_then(|p| self.active_route(Some(&p)));
+        self.proxy_profiles_with_active(active.as_ref())
+    }
+    pub fn proxy_profiles_with_active(&self, active: Option<&Value>) -> Value {
         let profiles: Vec<_> = self.effective.proxy.profiles.iter().map(|profile| {
             let checked = checked_proxy(&self.root, &self.effective, profile);
             let exists = crate::config::proxy_relative_path(&self.root, &profile.config, true).is_ok_and(|p| p.is_file());
@@ -121,7 +123,7 @@ impl Context {
     pub fn delete_proxy(&mut self, id: &str, delete_file: bool) -> Result<()> {
         self.assert_settings(true)?;
         let profile = self.proxy_profile(id)?;
-        if let Some(core) = self.recorded(Kind::Core, &win32::processes()?) {
+        if let Some(core) = self.recorded_by_pid(Kind::Core) {
             let active = self.active_route(Some(&core));
             let recorded_id = self
                 .identity(Kind::Core)
@@ -186,7 +188,7 @@ impl Context {
         let route = self.proxy_route(&profile)?;
         let built = self.static_route(&route)?;
         let descriptor = self.descriptor(&route)?;
-        let processes = win32::processes()?;
+        let processes = self.project_processes()?;
         let core = self.recorded(Kind::Core, &processes);
         let old_route = self.active_route(core.as_ref());
         if core.is_some() && old_route.is_none() {
@@ -246,7 +248,7 @@ impl Context {
                 "请先停止代理模式热点。",
             ));
         }
-        let processes = win32::processes()?;
+        let processes = self.project_processes()?;
         if !self.all_app(&processes).is_empty() || !self.all_firefox(&processes).is_empty() {
             return Err(ConfigError::new(
                 "APPLICATIONS_RUNNING",

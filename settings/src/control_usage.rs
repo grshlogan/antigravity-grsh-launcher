@@ -15,7 +15,7 @@ use crate::{
         AccountStatsCache, EPOCH_SENTINEL_MS, LEDGER_LOCK_TIMEOUT_MS, SnapshotBaseline,
         UnclaimedFingerprint, UsageAutoProbeStatus, UsageLedgerFile, UsageQuotaSnapshot,
         UsageSoloWindow, acquire_usage_ledger_lock, append_cli_quota_snapshot_with_folding,
-        build_usage_ledger_with_context, detect_current_fingerprint_for_dir,
+        build_usage_ledger_with_context, delete_quota_snapshot, detect_current_fingerprint_for_dir,
         effective_app_state_dir_override, load_account_stats_sidecar, load_auto_probe_status,
         load_ledger_file, local_timezone_offset_minutes, merge_account_stats_sidecar,
         parse_flexible_datetime_ms, parse_iso_ms, remove_account_from_stats_sidecar,
@@ -63,6 +63,99 @@ struct QuotaCanaryCache {
     core_creation_ticks: u64,
     app_port: u16,
     verified_at_ms: u64,
+}
+
+/// Result of the single shared canary cache decision. `agy_sha256` is the hash computed during
+/// this lookup, when one was computed, so callers can reuse it instead of hashing the executable
+/// a second time. `hit` is only ever true for an exact `(core_pid, core_creation_ticks, app_port,
+/// agy.exe SHA-256)` match inside the `<= 6h` TTL (ADR-009); `(size, mtime)` is never identity.
+pub(crate) struct CanaryCacheDecision {
+    pub(crate) hit: bool,
+    pub(crate) agy_sha256: Option<String>,
+}
+
+/// Inputs for `evaluate_canary_cache`. Kept as one struct so the evaluator stays readable and
+/// cannot drift into ad-hoc positional variants between production and tests.
+struct CanaryCacheQuery<'a> {
+    state_dir: &'a Path,
+    agy_exe: &'a Path,
+    core_pid: u32,
+    core_creation_ticks: u64,
+    app_port: u16,
+    now_ms: u64,
+    force_canary: bool,
+}
+
+/// Runs the one canary cache decision used by production (`probe_quota_cli_exec`) and tests.
+///
+/// `load_cache_within_root` is the only way to read the cache: `probe_quota_cli_exec` passes a
+/// closure over `self.load_canary_cache` so the root-bound `reject_reparse` / `owned_path`
+/// guards stay in front of every read; tests pass their synthetic cache loader.
+///
+/// Order of operations:
+/// 1. `force_canary` never touches the cache or the executable hash;
+/// 2. the cache is read exactly once from the verified path; an absent or malformed entry
+///    fails closed without hashing;
+/// 3. the cheap core identity / port / TTL gates reject stale entries before any hash read;
+/// 4. only once the cheap gates pass is the executable hashed, exactly once, and compared by
+///    content identity via `canary_cache_matches`;
+/// 5. an unreadable executable fails closed: no hit, and the canary must re-run.
+fn evaluate_canary_cache(
+    load_cache_within_root: impl FnOnce(&Path) -> Option<QuotaCanaryCache>,
+    query: CanaryCacheQuery<'_>,
+) -> CanaryCacheDecision {
+    let mut decision = CanaryCacheDecision {
+        hit: false,
+        agy_sha256: None,
+    };
+    if query.force_canary {
+        return decision;
+    }
+    let Some(cache) = load_cache_within_root(query.state_dir) else {
+        return decision;
+    };
+    let cheap_gates_ok = cache.core_pid == query.core_pid
+        && cache.core_creation_ticks != 0
+        && cache.core_creation_ticks == query.core_creation_ticks
+        && cache.app_port == query.app_port
+        && query.now_ms >= cache.verified_at_ms
+        && query.now_ms.saturating_sub(cache.verified_at_ms) <= QUOTA_CANARY_CACHE_TTL_MS;
+    if !cheap_gates_ok {
+        return decision;
+    }
+    let Ok(hash) = crate::hash_file(query.agy_exe) else {
+        return decision;
+    };
+    decision.hit = canary_cache_matches(
+        &cache,
+        &hash,
+        query.core_pid,
+        query.core_creation_ticks,
+        query.app_port,
+        query.now_ms,
+    );
+    decision.agy_sha256 = Some(hash);
+    decision
+}
+
+/// ADR-009 canary cache key: `(core_pid, core_creation_ticks, app_port, agy.exe SHA-256)` with a
+/// `<= 6h` TTL. `(size, mtime)` is never trusted as a substitute for the SHA-256 content identity,
+/// and any change to the executable forces a fresh canary run instead of a cache hit.
+fn canary_cache_matches(
+    cache: &QuotaCanaryCache,
+    agy_sha256: &str,
+    core_pid: u32,
+    core_creation_ticks: u64,
+    app_port: u16,
+    now_ms: u64,
+) -> bool {
+    cache.agy_sha256 == agy_sha256
+        && cache.core_pid == core_pid
+        && cache.core_creation_ticks != 0
+        && cache.core_creation_ticks == core_creation_ticks
+        && cache.app_port == app_port
+        && now_ms >= cache.verified_at_ms
+        && now_ms.saturating_sub(cache.verified_at_ms) <= QUOTA_CANARY_CACHE_TTL_MS
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1151,6 +1244,20 @@ impl Context {
         {
             return None;
         }
+        Self::load_canary_cache_at(state_dir)
+    }
+
+    /// Runs the single shared canary cache decision with the real root-bound cache loader
+    /// (`load_canary_cache` keeps `reject_reparse` / `owned_path` in front of every read).
+    /// `probe_quota_cli_exec` and the canary cache regressions both go through this method.
+    fn decide_canary_cache(&self, query: CanaryCacheQuery<'_>) -> CanaryCacheDecision {
+        evaluate_canary_cache(|state_dir| self.load_canary_cache(state_dir), query)
+    }
+
+    /// Reads and validates the canary cache JSON without needing a `Context`. The caller keeps
+    /// the root-bound guards (`reject_reparse`, `owned_path`) in `load_canary_cache`.
+    fn load_canary_cache_at(state_dir: &Path) -> Option<QuotaCanaryCache> {
+        let path = state_dir.join(QUOTA_CANARY_CACHE_FILENAME);
         let mut file = fs::File::open(&path).ok()?;
         let mut bytes = Vec::new();
         use std::io::Read;
@@ -2331,6 +2438,41 @@ impl Context {
         Ok(json!(self.build_ledger(&ledger)))
     }
 
+    pub fn delete_usage_quota_snapshot(&mut self, snapshot_id: &str) -> Result<Value> {
+        self.assert_settings(true)?;
+        let snapshot_id = snapshot_id.trim();
+        if snapshot_id.is_empty() {
+            return Err(ConfigError::new(
+                "CONFIG_INVALID",
+                "id",
+                "额度快照 ID 不能为空。",
+            ));
+        }
+        let state_dir = self.usage_state_dir()?;
+        let ledger_path = self.usage_ledger_path()?;
+        let _ledger_lock =
+            acquire_usage_ledger_lock(&self.root, &state_dir, LEDGER_LOCK_TIMEOUT_MS)?;
+        let mut ledger = load_ledger_file(&self.root, &ledger_path)?;
+        let deleted = delete_quota_snapshot(&mut ledger, snapshot_id).ok_or_else(|| {
+            ConfigError::new("USAGE_SNAPSHOT_NOT_FOUND", "id", "指定的额度快照不存在。")
+        })?;
+        save_ledger_file(&self.root, &ledger_path, &mut ledger)?;
+        drop(_ledger_lock);
+        self.sync_ledger_stats(&mut ledger, false)?;
+        Ok(json!({
+            "deleted_id": deleted.snapshot.id,
+            "account_id": deleted.snapshot.account_id,
+            "bucket": deleted.snapshot.bucket,
+            "window": deleted.snapshot.window,
+            "remaining_pct": deleted.snapshot.remaining_pct,
+            "recorded_at_ms": deleted.snapshot.recorded_at_ms,
+            "baseline_removed": deleted.baseline_removed,
+            "solo_claim_removed": deleted.solo_claim_removed,
+            "remaining_snapshots": ledger.quota_snapshots.len(),
+            "ledger": self.build_ledger(&ledger),
+        }))
+    }
+
     pub fn set_usage_solo_window(&mut self, query: SetUsageSoloWindowQuery) -> Result<Value> {
         self.assert_settings(true)?;
         let state_dir = self.usage_state_dir()?;
@@ -2825,12 +2967,10 @@ impl Context {
         } else {
             None
         };
-        let proxy_running = win32::processes().ok().is_some_and(|processes| {
-            self.recorded(Kind::Core, &processes).is_some_and(|core| {
-                win32::listeners().ok().is_some_and(|rows| {
-                    owned_listener(&rows, self.effective.proxy.app_port, core.pid)
-                })
-            })
+        let proxy_running = self.recorded_by_pid(Kind::Core).is_some_and(|core| {
+            win32::listeners()
+                .ok()
+                .is_some_and(|rows| owned_listener(&rows, self.effective.proxy.app_port, core.pid))
         });
         let cli_token_file_present = if portable_enabled && force_file_token_storage {
             portable_home
@@ -2887,8 +3027,7 @@ impl Context {
     }
 
     fn verify_owned_core_and_agy(&self) -> Result<(u32, u64, PathBuf)> {
-        let processes = win32::processes()?;
-        let core = self.recorded(Kind::Core, &processes).ok_or_else(|| {
+        let core = self.recorded_by_pid(Kind::Core).ok_or_else(|| {
             ConfigError::new(
                 "QUOTA_CLI_CORE_REQUIRED",
                 "proxy",
@@ -3134,19 +3273,27 @@ impl Context {
     ) -> Result<Value> {
         let state_dir = self.usage_state_dir()?;
         let app_port = self.effective.proxy.app_port;
-        let agy_sha256 = crate::hash_file(agy_exe)?;
         let now_before_canary = io::now_ms();
-        let canary_cached_ok = !force_canary
-            && self.load_canary_cache(&state_dir).is_some_and(|cache| {
-                cache.agy_sha256 == agy_sha256
-                    && cache.core_pid == core_pid
-                    && cache.core_creation_ticks != 0
-                    && cache.core_creation_ticks == core_creation_ticks
-                    && cache.app_port == app_port
-                    && now_before_canary >= cache.verified_at_ms
-                    && now_before_canary.saturating_sub(cache.verified_at_ms)
-                        <= QUOTA_CANARY_CACHE_TTL_MS
-            });
+        // One shared canary cache decision. `force_canary` never reads the cache; otherwise the
+        // cache is read once from the verified owned/reparse path, the cheap core/port/TTL gates
+        // reject stale entries before any SHA-256 read, and a hit always re-verifies the
+        // executable's content hash; `(size, mtime)` is never accepted as identity (ADR-009).
+        // The one shared decision: `probe_quota_cli_exec` and the tests call the same
+        // `Context::decide_canary_cache` method, which wires the root-guarded cache loader into
+        // `evaluate_canary_cache`. `force_canary` never reads the cache; otherwise the cache is
+        // read once from the verified owned/reparse path, cheap gates reject stale entries
+        // before any SHA-256 read, and a hit re-verifies the executable's content hash.
+        let decision = self.decide_canary_cache(CanaryCacheQuery {
+            state_dir: &state_dir,
+            agy_exe,
+            core_pid,
+            core_creation_ticks,
+            app_port,
+            now_ms: now_before_canary,
+            force_canary,
+        });
+        let canary_cached_ok = decision.hit;
+        let agy_sha256: Option<String> = decision.agy_sha256;
 
         let portable_env_owned = if self.effective.portable.enabled {
             self.ensure_portable_dirs()?;
@@ -3272,10 +3419,15 @@ impl Context {
                     "未能证明 CLI 严格经受控回环代理且失败关闭；已拒绝直连风险。",
                 ));
             }
+            // The canary result is cached solely under the verified SHA-256 content identity.
+            let verified_sha256 = match agy_sha256 {
+                Some(h) => h,
+                None => crate::hash_file(agy_exe)?,
+            };
             self.save_canary_cache(
                 &state_dir,
                 &QuotaCanaryCache {
-                    agy_sha256,
+                    agy_sha256: verified_sha256,
                     core_pid,
                     core_creation_ticks,
                     app_port,
@@ -3334,28 +3486,48 @@ impl Context {
         }
         let first_readings = parse_agy_usage_json(&output.stdout)?;
         let ledger_path = self.usage_ledger_path()?;
-        let existing_snapshots = load_ledger_file(&self.root, &ledger_path)?.quota_snapshots;
-        let (readings, _extra_reads) =
-            probe_with_bounce_debounce(first_readings, account_id, &existing_snapshots, 2, |_| {
-                thread::sleep(Duration::from_secs(2));
-                let extra_out = win32::run_captured(
-                    agy_exe,
-                    &cli_args,
-                    &self.root,
-                    &real_env,
-                    Duration::from_secs(QUOTA_CLI_TIMEOUT_SECS),
-                    QUOTA_CLI_MAX_STDOUT,
-                    QUOTA_CLI_MAX_STDERR,
-                )
-                .ok()?;
-                if extra_out.exit_code != Some(0) || extra_out.stdout_truncated {
-                    return None;
-                }
-                parse_agy_usage_json(&extra_out.stdout).ok()
-            });
-        let _ledger_lock =
+        let mut _ledger_lock =
             acquire_usage_ledger_lock(&self.root, &state_dir, LEDGER_LOCK_TIMEOUT_MS)?;
         let mut ledger = load_ledger_file(&self.root, &ledger_path)?;
+        let readings = if has_suspected_bounce(&first_readings, account_id, &ledger.quota_snapshots)
+        {
+            let existing_snapshots = ledger
+                .quota_snapshots
+                .iter()
+                .filter(|s| s.account_id == account_id)
+                .cloned()
+                .collect::<Vec<_>>();
+            drop(_ledger_lock);
+            let (debounced, _extra_reads) = probe_with_bounce_debounce(
+                first_readings,
+                account_id,
+                &existing_snapshots,
+                2,
+                |_| {
+                    thread::sleep(Duration::from_secs(2));
+                    let extra_out = win32::run_captured(
+                        agy_exe,
+                        &cli_args,
+                        &self.root,
+                        &real_env,
+                        Duration::from_secs(QUOTA_CLI_TIMEOUT_SECS),
+                        QUOTA_CLI_MAX_STDOUT,
+                        QUOTA_CLI_MAX_STDERR,
+                    )
+                    .ok()?;
+                    if extra_out.exit_code != Some(0) || extra_out.stdout_truncated {
+                        return None;
+                    }
+                    parse_agy_usage_json(&extra_out.stdout).ok()
+                },
+            );
+            _ledger_lock =
+                acquire_usage_ledger_lock(&self.root, &state_dir, LEDGER_LOCK_TIMEOUT_MS)?;
+            ledger = load_ledger_file(&self.root, &ledger_path)?;
+            debounced
+        } else {
+            first_readings
+        };
         self.refresh_ledger_stats_before_snapshot(&mut ledger)?;
         let now = io::now_ms();
         let baseline = ledger
@@ -3385,6 +3557,57 @@ impl Context {
         drop(_ledger_lock);
         Ok(json!(self.build_ledger(&ledger)))
     }
+}
+
+/// Test wrapper around the production canary cache decision. It only locates and loads the
+/// synthetic cache file (no gate or comparison logic of its own) and otherwise runs the exact
+/// `evaluate_canary_cache` that `probe_quota_cli_exec` calls, including the `force_canary`
+/// short-circuit.
+#[cfg(test)]
+pub(super) fn canary_cache_hit_for_test(
+    state_dir: &Path,
+    agy_exe: &Path,
+    core_pid: u32,
+    core_creation_ticks: u64,
+    app_port: u16,
+    now_ms: u64,
+) -> bool {
+    canary_cache_decision_for_test(
+        state_dir,
+        agy_exe,
+        core_pid,
+        core_creation_ticks,
+        app_port,
+        now_ms,
+        false,
+    )
+    .hit
+}
+
+/// Same as `canary_cache_hit_for_test` but exposes the reusable hash and the `force_canary`
+/// path, so tests can observe everything the shared evaluator decided.
+#[cfg(test)]
+pub(super) fn canary_cache_decision_for_test(
+    state_dir: &Path,
+    agy_exe: &Path,
+    core_pid: u32,
+    core_creation_ticks: u64,
+    app_port: u16,
+    now_ms: u64,
+    force_canary: bool,
+) -> CanaryCacheDecision {
+    evaluate_canary_cache(
+        Context::load_canary_cache_at,
+        CanaryCacheQuery {
+            state_dir,
+            agy_exe,
+            core_pid,
+            core_creation_ticks,
+            app_port,
+            now_ms,
+            force_canary,
+        },
+    )
 }
 
 #[cfg(test)]

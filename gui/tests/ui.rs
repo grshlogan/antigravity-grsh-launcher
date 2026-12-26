@@ -609,6 +609,118 @@ fn settings_navigation_loads_all_tabs_and_fits_min_width(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
+fn b12_portable_shell_allowlist_validates_and_saves_without_restart(cx: &mut TestAppContext) {
+    let mut settings = Settings::default();
+    let (handle, view, calls) = open_test_panel_with_settings(cx, 1180., 1800., {
+        let persisted = Mutex::new(settings.clone());
+        move |action, payload| {
+            let mut settings = persisted.lock().unwrap();
+            match action {
+                "GetSettings" => Ok(json!({"ok": true, "data": {
+                    "requested": {"settings": *settings, "revision": "portable-fixture"},
+                    "effective": *settings,
+                    "pending_restart": false,
+                }})),
+                "UpdateSettings" => {
+                    match payload["key"].as_str().unwrap() {
+                        "portable.restore_shell_host_home" => {
+                            settings.portable.restore_shell_host_home =
+                                payload["value"].as_bool().unwrap();
+                        }
+                        "portable.host_dir_links" => {
+                            settings.portable.host_dir_links =
+                                serde_json::from_value(payload["value"].clone()).unwrap();
+                        }
+                        key => panic!("unexpected write: {key}"),
+                    }
+                    Ok(json!({"ok": true, "data": {"pending_restart": false}}))
+                }
+                _ => Ok(json!({"ok": true, "data": []})),
+            }
+        }
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("nav-settings", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("switch-portable-restore-shell-host-home")
+                .is_some()
+        );
+        let id = gpui_kit::SharedString::from(antigravity_panel::settings_view::field_dom_id(
+            "portable.host_dir_links",
+        ));
+        assert!(window.try_find(id).is_some());
+        view.update(cx, |panel, cx| {
+            panel.on_settings_field_changed("portable.host_dir_links", r#"[".ssh"]"#.into(), cx);
+            panel.save_settings_changes(window, cx);
+        });
+        let state = view.read(cx).settings_state();
+        assert!(state.field_errors.contains_key("portable.host_dir_links"));
+        assert_eq!(state.draft.portable_host_dir_links, r#"[".ssh"]"#);
+    })
+    .unwrap();
+    assert!(
+        !calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(action, _)| action == "UpdateSettings")
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("switch-portable-restore-shell-host-home", cx);
+        assert!(
+            view.read(cx)
+                .settings_state()
+                .draft
+                .portable_restore_shell_host_home
+        );
+        view.update(cx, |panel, cx| {
+            panel.on_settings_field_changed(
+                "portable.host_dir_links",
+                r#"[".dev-tools","WorkCache"]"#.into(),
+                cx,
+            );
+            panel.save_settings_changes(window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let state = view.read(cx).settings_state();
+        assert!(!state.pending_restart);
+        assert!(state.pending_edits().is_empty());
+        settings = state.effective.clone().unwrap();
+    });
+    assert!(settings.portable.restore_shell_host_home);
+    assert_eq!(
+        settings.portable.host_dir_links,
+        [".dev-tools", "WorkCache"]
+    );
+    let calls = calls.lock().unwrap();
+    let writes = calls
+        .iter()
+        .filter(|(action, _)| action == "UpdateSettings")
+        .map(|(_, payload)| payload)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        writes,
+        [
+            &json!({"key": "portable.restore_shell_host_home", "value": true}),
+            &json!({"key": "portable.host_dir_links", "value": [".dev-tools", "WorkCache"]}),
+        ]
+    );
+}
+
+#[gpui_kit::test]
 fn settings_sequential_save_handles_partial_failure_and_retains_failed_draft(
     cx: &mut TestAppContext,
 ) {
@@ -2008,7 +2120,7 @@ fn settings_firefox_delete_confirmation_relocate_and_missing_record_flows(cx: &m
 fn worker_channel_disconnect_clears_busy_and_allows_window_close_and_startup_error_stays_closeable(
     cx: &mut TestAppContext,
 ) {
-    let (tx, rx) = std::sync::mpsc::channel::<Event>();
+    let (tx, rx) = antigravity_panel::async_runtime::event_channel::<Event>();
     let settings = Settings::default();
     let settings_disp: SettingsDispatcher = Arc::new(move |action, _| match action {
         "GetSettings" => Ok(json!({
@@ -2054,8 +2166,10 @@ fn worker_channel_disconnect_clears_busy_and_allows_window_close_and_startup_err
     let (handle, view) = finish_open_window(cx, opening, "open worker disconnect test panel");
 
     // 1. Enter busy state via an action, verify window close is blocked.
-    tx.send(Event::Status(Ok(sample_online_status(false, false))))
-        .unwrap();
+    assert!(
+        tx.send(Event::Status(Ok(sample_online_status(false, false))))
+            .is_ok()
+    );
     cx.background_executor
         .advance_clock(std::time::Duration::from_millis(120));
     cx.run_until_parked();
@@ -3743,12 +3857,7 @@ fn accounts_page_auto_refreshes_ledger_after_next_due_grace_window(cx: &mut Test
             "GetUsageLedger" => {
                 let mut count = ledger_calls_clone.lock().unwrap();
                 *count += 1;
-                let data = if *count == 1 {
-                    &initial_ledger
-                } else {
-                    &updated_ledger
-                };
-                Ok(json!({ "ok": true, "data": data }))
+                Ok(json!({ "ok": true, "data": &updated_ledger }))
             }
             "GetSettings" => Ok(json!({
                 "ok": true,
@@ -3771,7 +3880,10 @@ fn accounts_page_auto_refreshes_ledger_after_next_due_grace_window(cx: &mut Test
     cx.run_until_parked();
 
     let count_after_load = *ledger_calls.lock().unwrap();
-    assert_eq!(count_after_load, 1);
+    assert_eq!(
+        count_after_load, 0,
+        "reload_usage_dashboard must consume embedded ledger instead of firing redundant GetUsageLedger"
+    );
 
     // Trigger quiet refresh past the grace buffer and verify next_due_ms advances.
     cx.update_window(handle, |_, window, cx| {
@@ -3783,7 +3895,7 @@ fn accounts_page_auto_refreshes_ledger_after_next_due_grace_window(cx: &mut Test
     .unwrap();
     cx.run_until_parked();
 
-    assert_eq!(*ledger_calls.lock().unwrap(), 2);
+    assert_eq!(*ledger_calls.lock().unwrap(), 1);
     cx.update_window(handle, |_, _, cx| {
         assert_eq!(
             view.read(cx)
@@ -4333,6 +4445,19 @@ fn disabling_app_module_reconciles_target_preset_and_cli_notice_clears(cx: &mut 
         assert!(
             window.try_find("cli-copied-notice").is_none(),
             "cli-copied-notice must auto-clear after 4s"
+        );
+
+        // R04-N01: Direct Settings tab click clears cli_copied_notice immediately.
+        window.click("btn-cli-copy-login", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("cli-copied-notice").is_some());
+        window.click(SettingsTab::General.id(), cx);
+        window.render_frame(cx);
+        window.click(SettingsTab::Components.id(), cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("cli-copied-notice").is_none(),
+            "direct Settings tab click must clear cli_copied_notice"
         );
     })
     .unwrap();

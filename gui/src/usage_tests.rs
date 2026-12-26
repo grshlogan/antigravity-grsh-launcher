@@ -755,6 +755,232 @@ fn open_headless_usage_panel_sized(
 }
 
 #[gpui_kit::test]
+fn b12_ui_preferences_hydrate_reconcile_and_debounce_partial_saves(cx: &mut TestAppContext) {
+    use crate::{model::UsageSubView, state::ProtocolFilter};
+    use ag_settings::ui_prefs::UiPreferences;
+    use gpui_kit::component::ActiveTheme as _;
+
+    let drain_ready = |cx: &TestAppContext| while cx.background_executor.tick() {};
+    let (dashboard, detail) = sample_mock_dashboard();
+    let (handle, view, _, calls) = open_headless_usage_panel(cx, move |action, _| match action {
+        "GetUsageDashboard" => Ok(json!({"ok": true, "data": dashboard})),
+        "GetUsageSession" => Ok(json!({"ok": true, "data": detail})),
+        "SaveUiPreferences" => Ok(json!({"ok": true, "data": {
+            "ui": UiPreferences::default(), "pending_restart": false,
+        }})),
+        _ => Ok(json!({"ok": true, "data": {}})),
+    });
+    let prefs = UiPreferences {
+        theme: "light".into(),
+        protocol_filter: "tcp".into(),
+        remember_last_page: true,
+        last_page: "connections".into(),
+        lifecycle_expanded: true,
+        langpack_expanded: true,
+        usage_range: "30d".into(),
+        usage_account_id: "missing-account".into(),
+        usage_model: "missing-model".into(),
+        usage_workspace: "missing-workspace".into(),
+        usage_tag: "missing-tag".into(),
+        context_chart_cap_tokens: 1_000_000,
+        ..Default::default()
+    };
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |panel, cx| {
+            panel.initialize_ui_preferences(prefs, true, window, cx)
+        });
+        assert_eq!(cx.theme().mode, ThemeMode::Light);
+        let panel = view.read(cx);
+        assert_eq!(panel.state.page, Page::Connections);
+        assert_eq!(panel.state.protocol_filter, ProtocolFilter::Tcp);
+        assert!(panel.settings.lifecycle_expanded && panel.settings.langpack_expanded);
+        assert_eq!(panel.usage.context_chart_cap_tokens, 1_000_000);
+        assert_eq!(panel.usage.sessions_range, "all");
+        view.update(cx, |panel, cx| {
+            panel.settings.draft.portable_host_dir_links = r#"[".draft-only"]"#.into();
+            panel.usage.filters.search = "transient search".into();
+            panel.select_usage_view(UsageSubView::Sessions, window, cx);
+        });
+    })
+    .unwrap();
+    drain_ready(cx);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .find("usage-sessions-range-badge")
+                .label()
+                .is_some_and(|text| text.contains("全部"))
+        );
+        let filters = &view.read(cx).usage.filters;
+        assert_eq!(filters.range, "30d");
+        assert_eq!(filters.search, "transient search");
+        assert!(
+            filters.account_id.is_empty()
+                && filters.model.is_empty()
+                && filters.workspace.is_empty()
+                && filters.tag.is_empty()
+        );
+    })
+    .unwrap();
+    cx.background_executor
+        .advance_clock(Duration::from_millis(200));
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |panel, cx| {
+            panel.select_usage_view(UsageSubView::Overview, window, cx);
+            panel.usage.overview_filters_open = true;
+            panel.queue_ui_preferences_save(cx);
+        });
+    })
+    .unwrap();
+    drain_ready(cx);
+    cx.background_executor
+        .advance_clock(Duration::from_millis(399));
+    drain_ready(cx);
+    assert!(
+        !calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(action, _)| action == "SaveUiPreferences")
+    );
+    cx.background_executor
+        .advance_clock(Duration::from_millis(1));
+    drain_ready(cx);
+
+    cx.update(|cx| {
+        let panel = view.read(cx);
+        assert_eq!(
+            panel.settings.draft.portable_host_dir_links,
+            r#"[".draft-only"]"#
+        );
+        assert_eq!(panel.usage.sessions_range, "all");
+        assert!(!panel.settings.pending_restart);
+        assert_eq!(cx.theme().mode, ThemeMode::Light);
+    });
+    let calls = calls.lock().unwrap();
+    let queries: Vec<_> = calls
+        .iter()
+        .filter(|(name, _)| name == "GetUsageDashboard")
+        .map(|(_, payload)| payload)
+        .collect();
+    assert_eq!(
+        queries
+            .iter()
+            .map(|p| p["range"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["all", "all", "30d"]
+    );
+    let patches: Vec<_> = calls
+        .iter()
+        .filter(|(name, _)| name == "SaveUiPreferences")
+        .map(|(_, payload)| payload)
+        .collect();
+    assert_eq!(
+        patches,
+        [&json!({
+            "last_page": "usage_overview", "overview_filters_open": true,
+            "usage_account_id": "", "usage_model": "", "usage_workspace": "", "usage_tag": "",
+        })]
+    );
+}
+
+#[gpui_kit::test]
+fn b12_snapshot_delete_cancel_error_then_enriched_ledger_success(cx: &mut TestAppContext) {
+    use crate::model::UsageSubView;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (mut dashboard, _) = sample_mock_dashboard();
+    let mut ledger = dashboard.ledger.take().unwrap();
+    ledger.quota_snapshots.truncate(2);
+    ledger.solo_windows.clear();
+    ledger.auto_probe_status = None;
+    let id = ledger.quota_snapshots[0].id.clone();
+    let deleted_id = id.clone();
+    let survivor = ledger.quota_snapshots[1].id.clone();
+    let mut remaining = ledger.clone();
+    remaining.quota_snapshots.remove(0);
+    remaining.solo_claimed_snapshot_ids.clear();
+    let attempts = AtomicUsize::new(0);
+    let (handle, view, _, calls) =
+        open_headless_usage_panel_sized(cx, 1180., 1900., move |action, payload| {
+            assert_eq!(action, "DeleteUsageQuotaSnapshot");
+            assert_eq!(payload, json!({"id": deleted_id}));
+            if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                Ok(json!({"ok": false, "error": {"code": "USAGE_SNAPSHOT_NOT_FOUND"}}))
+            } else {
+                Ok(json!({"ok": true, "data": {"deleted_id": deleted_id, "ledger": remaining}}))
+            }
+        });
+    let delete = gpui_kit::SharedString::from(format!("btn-usage-delete-snapshot-{id}"));
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |panel, cx| {
+            panel.state.page = Page::Usage;
+            panel.usage.sub_view = UsageSubView::Accounts;
+            panel.usage.loaded = true;
+            panel.usage.accounts_expand_snapshots = true;
+            panel.usage.dashboard = dashboard;
+            panel.usage.apply_refreshed_ledger(ledger);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert_eq!(window.find(delete.clone()).role(), Some(Role::Button));
+        window.click(delete.clone(), cx);
+        window.render_frame(cx);
+        window.click("btn-usage-cancel-snapshot-delete", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("btn-usage-confirm-snapshot-delete")
+                .is_none()
+        );
+        assert!(calls.lock().unwrap().is_empty());
+        window.click(delete.clone(), cx);
+        window.render_frame(cx);
+        window.click("btn-usage-confirm-snapshot-delete", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let error = window.find("usage-snapshot-delete-error");
+        assert_eq!(error.role(), Some(Role::Alert));
+        assert!(error.label().is_some_and(|text| text.contains("已不存在")));
+        assert_eq!(view.read(cx).usage.ledger.quota_snapshots.len(), 2);
+        window.click("btn-usage-confirm-snapshot-delete", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(delete).is_none());
+        assert_eq!(
+            window.find("usage-snapshot-delete-success").role(),
+            Some(Role::Status)
+        );
+        let usage = &view.read(cx).usage;
+        assert_eq!(usage.ledger.quota_snapshots.len(), 1);
+        assert_eq!(usage.ledger.quota_snapshots[0].id, survivor);
+        assert!(usage.ledger.solo_claimed_snapshot_ids.is_empty());
+        assert_eq!(
+            usage
+                .dashboard
+                .ledger
+                .as_ref()
+                .unwrap()
+                .quota_snapshots
+                .len(),
+            1
+        );
+    })
+    .unwrap();
+    assert_eq!(calls.lock().unwrap().len(), 2);
+}
+
+#[gpui_kit::test]
 fn headless_hotspot_gateway_unready_renders_warning_and_dispatches_reset_or_elevation(
     cx: &mut TestAppContext,
 ) {
@@ -1007,7 +1233,7 @@ fn headless_usage_accounts_family_pool_modals_and_pinned_footers_render_and_disp
         .map(|(name, _)| name.clone())
         .collect();
     assert!(recorded_actions.contains(&"GetUsageDashboard".to_string()));
-    assert!(recorded_actions.contains(&"GetUsageLedger".to_string()));
+    assert!(!recorded_actions.contains(&"GetUsageLedger".to_string()));
     assert!(recorded_actions.contains(&"ProbeUsageQuotaCli".to_string()));
 }
 
@@ -1309,12 +1535,17 @@ fn headless_usage_v11_sessions_rollup_cascade_timeline_curves_segment_batch_and_
     .unwrap();
     cx.run_until_parked();
 
-    // Switch to Sessions tab and inspect rollup line, tri-axis curves, timeline, annotation, & UUID copy.
+    // Sessions starts a query for its independent range; wait before editing attribution.
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.click("nav-usage-sessions", cx);
-        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
 
+    // Inspect rollup line, tri-axis curves, timeline, annotation, & UUID copy.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
         let rollup = window.find("usage-session-rollup-bar");
         let rollup_aria = rollup.label().unwrap_or_default().to_string();
         assert!(
@@ -1380,7 +1611,7 @@ fn headless_usage_v11_sessions_rollup_cascade_timeline_curves_segment_batch_and_
     .unwrap();
     cx.run_until_parked();
 
-    // Switch to Annotation tab -> save with default cascade_subagents = true and exclude_from_totals on
+    // Switch to Annotation tab -> save with default cascade_subagents = false and exclude_from_totals on
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.click("usage-session-tab-annotation", cx);
@@ -1391,7 +1622,7 @@ fn headless_usage_v11_sessions_rollup_cascade_timeline_curves_segment_batch_and_
                 .try_find("chk-usage-annotation-cascade-subagents")
                 .is_some()
         );
-        assert!(view.read(cx).usage.annotation_cascade_subagents);
+        assert!(!view.read(cx).usage.annotation_cascade_subagents);
         window.click("btn-usage-ann-exclude", cx);
         window.render_frame(cx);
         window.click("btn-usage-save-annotation", cx);
@@ -1399,12 +1630,12 @@ fn headless_usage_v11_sessions_rollup_cascade_timeline_curves_segment_batch_and_
     .unwrap();
     cx.run_until_parked();
 
-    // Uncheck annotation cascade_subagents and save again -> cascade_subagents: false
+    // Check annotation cascade_subagents and save again -> cascade_subagents: true
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.click("chk-usage-annotation-cascade-subagents", cx);
         window.render_frame(cx);
-        assert!(!view.read(cx).usage.annotation_cascade_subagents);
+        assert!(view.read(cx).usage.annotation_cascade_subagents);
         window.click("btn-usage-save-annotation", cx);
     })
     .unwrap();
@@ -1461,16 +1692,16 @@ fn headless_usage_v11_sessions_rollup_cascade_timeline_curves_segment_batch_and_
         recorded.iter().any(|(name, p)| {
             name == "SaveUsageSessionAnnotation"
                 && p.get("exclude_from_totals").and_then(Value::as_bool) == Some(true)
-                && p.get("cascade_subagents").and_then(Value::as_bool) == Some(true)
+                && p.get("cascade_subagents").and_then(Value::as_bool) == Some(false)
         }),
-        "annotation save with default checkbox must pass cascade_subagents: true"
+        "annotation save with default checkbox must pass cascade_subagents: false"
     );
     assert!(
         recorded.iter().any(|(name, p)| {
             name == "SaveUsageSessionAnnotation"
-                && p.get("cascade_subagents").and_then(Value::as_bool) == Some(false)
+                && p.get("cascade_subagents").and_then(Value::as_bool) == Some(true)
         }),
-        "annotation save after unchecking must pass cascade_subagents: false"
+        "annotation save after checking must pass cascade_subagents: true"
     );
     assert!(
         recorded.iter().any(|(name, p)| {
@@ -3266,6 +3497,121 @@ fn r03_f02_and_f06_display_share_and_manual_reference_fit_meta() {
     assert!(!resolved_other.truncated_by_pool_cap);
 }
 
+#[test]
+fn r04_f01_non_utc8_solo_window_preset_and_edit_roundtrip_symmetry() {
+    use crate::usage_settings::{
+        compute_solo_window_preset_with_offset, format_datetime_full_with_offset,
+    };
+    let now_ms =
+        ag_settings::parse_flexible_datetime_ms("2026-12-22T02:30:00Z", 0).expect("valid UTC");
+    for offset_min in [-300, 0, 330, 480, 540] {
+        let formatted = format_datetime_full_with_offset(now_ms, offset_min);
+        let parsed = ag_settings::parse_flexible_datetime_ms(&formatted, offset_min)
+            .expect("formatted local datetime must parse back cleanly");
+        assert_eq!(
+            parsed, now_ms,
+            "offset={offset_min} roundtrip mismatch: {formatted}"
+        );
+
+        let (s2, e2, _) = compute_solo_window_preset_with_offset("last_2h", now_ms, offset_min);
+        let ps2 = ag_settings::parse_flexible_datetime_ms(&s2, offset_min).unwrap();
+        let pe2 = ag_settings::parse_flexible_datetime_ms(&e2, offset_min).unwrap();
+        assert_eq!(pe2 - ps2, 2 * 3_600_000);
+        assert_eq!(pe2, now_ms);
+
+        let (sd, ed, _) = compute_solo_window_preset_with_offset("today_dawn", now_ms, offset_min);
+        let psd = ag_settings::parse_flexible_datetime_ms(&sd, offset_min).unwrap();
+        let ped = ag_settings::parse_flexible_datetime_ms(&ed, offset_min).unwrap();
+        assert_eq!(ped - psd, 5 * 3_600_000);
+    }
+}
+
+#[gpui_kit::test]
+fn b09_sessions_range_badge_and_550k_context_ceiling_ui(cx: &mut TestAppContext) {
+    let (mut dash, mut detail) = sample_mock_dashboard();
+    for pt in &mut detail.step_series {
+        pt.context_tokens = Some(pt.context_tokens.unwrap_or(0).min(321_200));
+    }
+    if let Some(last) = detail.step_series.last_mut() {
+        last.context_tokens = Some(321_200);
+    }
+    dash.sessions.iter_mut().for_each(|s| {
+        s.current_context = s.current_context.min(321_200);
+    });
+    let dash_clone = dash.clone();
+    let detail_clone = detail.clone();
+    let settings = ag_settings::Settings::default();
+
+    let (handle, view, _, _) =
+        open_headless_usage_panel_sized(cx, 1280.0, 960.0, move |action, _| match action {
+            "GetUsageDashboard" => Ok(json!({ "ok": true, "data": dash_clone })),
+            "GetUsageSession" => Ok(json!({ "ok": true, "data": detail_clone })),
+            "GetSettings" => Ok(json!({
+                "ok": true,
+                "data": {
+                    "requested": { "settings": settings, "revision": "rev-b09" },
+                    "effective": settings,
+                    "error": null,
+                    "pending_restart": false
+                }
+            })),
+            _ => Ok(json!({ "ok": true, "data": {} })),
+        });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("nav-usage-sessions", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            !view.read(cx).usage.sessions_filters_open,
+            "filters start collapsed"
+        );
+        let badge = window.find("usage-sessions-range-badge");
+        assert!(
+            badge.label().is_some_and(|l| l.contains("全部")),
+            "collapsed Sessions header must show active range badge, got: {:?}",
+            badge.label()
+        );
+        let ceiling = window.find("usage-curve-ctx-ceiling");
+        let label = ceiling.label().unwrap_or_default().to_string();
+        assert!(
+            label.contains("321.2K") && label.contains("550"),
+            "context ceiling must use 550K baseline when peak < 550K, got: {label}"
+        );
+    })
+    .unwrap();
+
+    // Expanding peak above 550K scales Y-axis ceiling dynamically.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |panel, cx| {
+            if let Some(d) = panel.usage.session_detail.as_mut()
+                && let Some(last) = d.step_series.last_mut()
+            {
+                last.context_tokens = Some(620_000);
+            }
+            panel.usage.curve_cache = None;
+            panel.usage.viewport_curves_cache.borrow_mut().take();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        let label = window
+            .find("usage-curve-ctx-ceiling")
+            .label()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            label.contains("620.0K / 620.0K"),
+            "context ceiling must expand above 550K when step exceeds 550K, got: {label}"
+        );
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn r03_f06_hidden_pool_input_ignored_and_solo_note_shows_live_error(cx: &mut TestAppContext) {
     let saved_payloads = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -3347,4 +3693,349 @@ fn r03_f06_hidden_pool_input_ignored_and_solo_note_shows_live_error(cx: &mut Tes
         assert!(window.try_find("usage-modal-solo-window-error").is_some());
     })
     .unwrap();
+}
+
+/// F03 regression: a single isolated point must survive both the plain and the min/max
+/// downsampled paint path, at any source length, without being dropped for lack of a segment.
+#[test]
+fn r05_f03_isolated_single_point_is_drawn_as_dot() {
+    use crate::usage_charts::{DecimatedPolylineOp, decimated_polyline_geometry};
+
+    // Exact (non-downsampled) single point.
+    let only = vec![(7usize, 42.0_f64, false)];
+    assert_eq!(
+        decimated_polyline_geometry(&only, 10),
+        vec![DecimatedPolylineOp::Dot(7, 42.0)]
+    );
+    // A single-vertex run after a real gap stays an isolated dot.
+    let after_gap = vec![(0usize, 1.0_f64, false), (5usize, 2.0_f64, true)];
+    assert_eq!(
+        decimated_polyline_geometry(&after_gap, 10),
+        vec![
+            DecimatedPolylineOp::Dot(0, 1.0),
+            DecimatedPolylineOp::Dot(5, 2.0)
+        ]
+    );
+
+    // Small series (n <= cols, no downsampling): a real None gap must still break the run so the
+    // painter never bridges it, while a single point around it stays a dot.
+    use crate::usage_charts::decimate_polyline_minmax_with_gaps;
+    let small: Vec<Option<f64>> =
+        vec![Some(1.0), Some(2.0), None, Some(3.0), None, None, Some(4.0)];
+    let dec = decimate_polyline_minmax_with_gaps(&small, 64);
+    assert_eq!(
+        dec,
+        vec![
+            (0, 1.0, false),
+            (1, 2.0, false),
+            (3, 3.0, true),
+            (6, 4.0, true),
+        ]
+    );
+    assert_eq!(
+        decimated_polyline_geometry(&dec, small.len()),
+        vec![
+            DecimatedPolylineOp::Move(0, 1.0),
+            DecimatedPolylineOp::Line(1, 2.0),
+            DecimatedPolylineOp::Dot(3, 3.0),
+            DecimatedPolylineOp::Dot(6, 4.0),
+        ]
+    );
+}
+
+/// F03 regression: multiple single-point runs mixed with multi-point runs each get their own
+/// geometry (dots for singletons, move/line runs for the rest) and never bridge a gap.
+#[test]
+fn r05_f03_mixed_single_and_multi_point_runs_do_not_bridge_gaps() {
+    use crate::usage_charts::{DecimatedPolylineOp, decimated_polyline_geometry};
+
+    // Run A: 2 points; Run B: 1 point; Run C: 3 points.
+    let pts = vec![
+        (0usize, 10.0_f64, false),
+        (1usize, 20.0_f64, false),
+        (4usize, 30.0_f64, true),
+        (8usize, 40.0_f64, true),
+        (9usize, 50.0_f64, false),
+        (10usize, 60.0_f64, false),
+    ];
+    assert_eq!(
+        decimated_polyline_geometry(&pts, 12),
+        vec![
+            DecimatedPolylineOp::Move(0, 10.0),
+            DecimatedPolylineOp::Line(1, 20.0),
+            DecimatedPolylineOp::Dot(4, 30.0),
+            DecimatedPolylineOp::Move(8, 40.0),
+            DecimatedPolylineOp::Line(9, 50.0),
+            DecimatedPolylineOp::Line(10, 60.0),
+        ]
+    );
+}
+
+/// F03 regression: a min/max downsampled contiguous run emits non-contiguous source indices; the
+/// geometry must still connect them (no `None` gap in the source means no break), and the
+/// downsampled vertex count must remain bounded.
+#[test]
+fn r05_f03_minmax_sparse_indices_without_gaps_stay_connected() {
+    use crate::usage_charts::{
+        DecimatedPolylineOp, decimate_polyline_minmax_with_gaps, decimated_polyline_geometry,
+    };
+
+    // 901 contiguous samples downsampled to 40 columns -> sparse indices (e.g. 0,22,45,...).
+    let values: Vec<Option<f64>> = (0..901)
+        .map(|i| Some((i as f64).sin() * 50.0 + 60.0))
+        .collect();
+    let dec = decimate_polyline_minmax_with_gaps(&values, 40);
+    assert!(
+        dec.len() <= 80,
+        "decimated count {} exceeds 2*cols",
+        dec.len()
+    );
+    assert!(
+        dec.iter().all(|&(_, _, gap)| !gap),
+        "contiguous run must never be flagged as a gap"
+    );
+    assert!(
+        dec.windows(2).all(|w| w[1].0.saturating_sub(w[0].0) >= 1),
+        "indices must be strictly increasing"
+    );
+    let ops = decimated_polyline_geometry(&dec, values.len());
+    assert!(matches!(ops.first(), Some(DecimatedPolylineOp::Move(_, _))));
+    assert!(
+        ops.iter()
+            .all(|op| !matches!(op, DecimatedPolylineOp::Dot(_, _))),
+        "a contiguous run is never split into single-vertex dots"
+    );
+    assert_eq!(
+        ops.iter()
+            .filter(|op| matches!(op, DecimatedPolylineOp::Line(_, _)))
+            .count(),
+        dec.len() - 1,
+        "every downsampled vertex after the first is connected"
+    );
+}
+
+/// F03 regression: the minimap's 720-column downsampling of a 721..1400 sample session (the old
+/// `total_len <= 1400` heuristic range) must keep connections and isolated dots intact.
+#[test]
+fn r05_f03_minimap_721_to_1400_triggers_no_bogus_break() {
+    use crate::usage_charts::{
+        DecimatedPolylineOp, decimate_polyline_minmax_with_gaps, decimated_polyline_geometry,
+    };
+
+    for total in [721usize, 900, 1200, 1400] {
+        let mut values: Vec<Option<f64>> = (0..total).map(|i| Some((i % 37) as f64)).collect();
+        // Isolated single-sample run surrounded by real gaps (indices 199..=201 are missing, so
+        // the 999.0 peak at 200 forms its own one-vertex run after downsampling).
+        values[100] = None;
+        values[101] = None;
+        values[199] = None;
+        values[200] = Some(999.0);
+        values[201] = None;
+        let dec = decimate_polyline_minmax_with_gaps(&values, 720);
+        assert!(dec.len() <= 1440);
+        let ops = decimated_polyline_geometry(&dec, total);
+        assert!(
+            ops.iter()
+                .any(|op| matches!(op, DecimatedPolylineOp::Dot(_, _))),
+            "isolated 999.0 sample at index 200 must render as a dot for total={total}"
+        );
+        assert!(
+            ops.iter()
+                .any(|op| matches!(op, DecimatedPolylineOp::Line(_, _))),
+            "the surrounding contiguous run must still draw connected segments"
+        );
+    }
+}
+
+/// F03 regression: a real `None` gap coexisting with a downsampled contiguous run must break
+/// exactly at the gap and continue connecting the sparse (non-gap) indices.
+#[test]
+fn r05_f03_real_gap_coexists_with_sparse_contiguous_run() {
+    use crate::usage_charts::{
+        DecimatedPolylineOp, decimate_polyline_minmax_with_gaps, decimated_polyline_geometry,
+    };
+
+    // 1000 samples: contiguous 0..=499, a 60-sample None gap, contiguous 560..=999.
+    let mut values: Vec<Option<f64>> = (0..1000)
+        .map(|i| {
+            if !(500..560).contains(&i) {
+                Some(i as f64)
+            } else {
+                None
+            }
+        })
+        .collect();
+    values[10] = None;
+    let dec = decimate_polyline_minmax_with_gaps(&values, 20);
+    let ops = decimated_polyline_geometry(&dec, values.len());
+    // Two real breaks exist (the None at index 10 and the 60-sample gap at 500..560), so the
+    // geometry must produce 3 sub-paths: [0..=9], [11..=499], [560..=999]. Each side stays
+    // connected across the sparse min/max indices.
+    let moves = ops
+        .iter()
+        .filter(|op| matches!(op, DecimatedPolylineOp::Move(_, _)))
+        .count();
+    let lines = ops
+        .iter()
+        .filter(|op| matches!(op, DecimatedPolylineOp::Line(_, _)))
+        .count();
+    assert_eq!(
+        moves, 3,
+        "both real breaks (index 10 None and the 60-sample gap) must split into 3 sub-paths"
+    );
+    assert!(lines >= 2, "both sides must draw connected segments");
+}
+
+/// F04 regression: the solo-window save/edit confirmation must format timestamps with the same
+/// local-timezone offset that the display (`format_solo_window_range`) uses, over negative and
+/// non-hour offsets and all bounded/unbounded/`fingerprint_zero` states.
+#[test]
+fn r05_f04_solo_window_confirm_uses_local_offset_like_display() {
+    use crate::usage_settings::{
+        format_datetime_compact_with_offset, format_datetime_full_with_offset,
+        format_solo_window_confirm_range_with_offset,
+    };
+
+    let start_ms = ag_settings::parse_flexible_datetime_ms("2026-12-22T02:30:00Z", 0)
+        .expect("valid UTC start");
+    let end_ms =
+        ag_settings::parse_flexible_datetime_ms("2026-12-22T05:00:00Z", 0).expect("valid UTC end");
+
+    for offset_min in [-300, -210, 0, 330, 480, 540, -660] {
+        // Bounded exact window.
+        let confirm = format_solo_window_confirm_range_with_offset(
+            "exact",
+            Some(start_ms),
+            Some(end_ms),
+            offset_min,
+        );
+        let display_start = format_datetime_full_with_offset(start_ms, offset_min);
+        let display_end = format_datetime_compact_with_offset(end_ms, offset_min);
+        assert!(
+            confirm.contains(&display_end),
+            "confirm `{confirm}` must contain the display end `{display_end}` at offset {offset_min}"
+        );
+        assert!(
+            confirm.contains(&format_datetime_compact_with_offset(start_ms, offset_min)),
+            "confirm `{confirm}` must use the same offset for the start at offset {offset_min}"
+        );
+        assert!(
+            !display_start.is_empty(),
+            "sanity: display start formatting is non-empty"
+        );
+
+        // Unbounded open window.
+        let open =
+            format_solo_window_confirm_range_with_offset("exact", Some(start_ms), None, offset_min);
+        assert!(open.contains("持续独享中"));
+        assert!(open.contains(&format_datetime_compact_with_offset(start_ms, offset_min)));
+
+        // fingerprint_zero + unbounded.
+        let fp_open = format_solo_window_confirm_range_with_offset(
+            "fingerprint_zero",
+            None,
+            None,
+            offset_min,
+        );
+        assert_eq!(fp_open, "指纹零点 – 持续独享中");
+
+        // fingerprint_zero with a bounded end.
+        let fp_end = format_solo_window_confirm_range_with_offset(
+            "fingerprint_zero",
+            None,
+            Some(end_ms),
+            offset_min,
+        );
+        assert!(fp_end.starts_with("指纹零点 – "));
+        assert!(fp_end.contains(&format_datetime_compact_with_offset(end_ms, offset_min)));
+    }
+}
+
+/// F03 follow-up (same-bucket correctness): when one bucket holds several real runs separated by
+/// `None`, each run must keep its own min/max in source order instead of the bucket-wide min/max
+/// with a hard-coded `gap = false` on its second vertex. Counterexample from review:
+/// `[Some(1.0), None, Some(3.0), None, Some(2.0)]` with `max_columns = 1`.
+#[test]
+fn r05_f03_same_bucket_multiple_runs_keep_own_minmax() {
+    use crate::usage_charts::{
+        DecimatedPolylineOp, decimate_polyline_minmax_with_gaps, decimated_polyline_geometry,
+    };
+
+    let values: Vec<Option<f64>> = vec![Some(1.0), None, Some(3.0), None, Some(2.0)];
+    let dec = decimate_polyline_minmax_with_gaps(&values, 1);
+    assert_eq!(
+        dec,
+        vec![(0, 1.0, false), (2, 3.0, true), (4, 2.0, true)],
+        "three single-point runs must stay separate, each with its own min/max"
+    );
+    assert_eq!(
+        decimated_polyline_geometry(&dec, values.len()),
+        vec![
+            DecimatedPolylineOp::Dot(0, 1.0),
+            DecimatedPolylineOp::Dot(2, 3.0),
+            DecimatedPolylineOp::Dot(4, 2.0),
+        ],
+        "no line may connect across a real None gap"
+    );
+
+    // A two-sample run inside the same single bucket keeps both of its points connected.
+    let values2: Vec<Option<f64>> = vec![Some(1.0), None, Some(2.0), Some(5.0)];
+    let dec2 = decimate_polyline_minmax_with_gaps(&values2, 1);
+    assert_eq!(dec2, vec![(0, 1.0, false), (2, 2.0, true), (3, 5.0, false)]);
+    assert_eq!(
+        decimated_polyline_geometry(&dec2, values2.len()),
+        vec![
+            DecimatedPolylineOp::Dot(0, 1.0),
+            DecimatedPolylineOp::Move(2, 2.0),
+            DecimatedPolylineOp::Line(3, 5.0),
+        ]
+    );
+}
+
+/// F03 follow-up: a multi-point run sharing one bucket with a real gap emits min/max for each
+/// side of the gap (both sides at most 2 vertices), and a flat multi-sample run is still drawn
+/// as its two boundary vertices rather than collapsed to a single "source single point".
+#[test]
+fn r05_f03_same_bucket_multi_point_runs_with_gap_keep_bounds() {
+    use crate::usage_charts::{
+        DecimatedPolylineOp, decimate_polyline_minmax_with_gaps, decimated_polyline_geometry,
+    };
+
+    // One bucket (max_columns = 1) holding two multi-point runs: [5,5,6] and [5,5].
+    let values: Vec<Option<f64>> =
+        vec![Some(5.0), Some(5.0), Some(6.0), None, Some(5.0), Some(5.0)];
+    let dec = decimate_polyline_minmax_with_gaps(&values, 1);
+    assert_eq!(
+        dec,
+        vec![
+            (0, 5.0, false),
+            (2, 6.0, false),
+            (4, 5.0, true),
+            (5, 5.0, false),
+        ],
+        "both multi-point runs keep their own min/max on their own side of the gap"
+    );
+    assert_eq!(
+        decimated_polyline_geometry(&dec, values.len()),
+        vec![
+            DecimatedPolylineOp::Move(0, 5.0),
+            DecimatedPolylineOp::Line(2, 6.0),
+            DecimatedPolylineOp::Move(4, 5.0),
+            DecimatedPolylineOp::Line(5, 5.0),
+        ]
+    );
+
+    // A flat 4-sample run (all equal) is a multi-sample run, not a source single point: it must
+    // still emit two vertices (index 0 and index 3) and be drawn as a Move/Line pair, not a Dot.
+    let flat: Vec<Option<f64>> = vec![Some(5.0), Some(5.0), Some(5.0), Some(5.0)];
+    let flat_dec = decimate_polyline_minmax_with_gaps(&flat, 1);
+    assert_eq!(flat_dec, vec![(0, 5.0, false), (3, 5.0, false)]);
+    assert_eq!(
+        decimated_polyline_geometry(&flat_dec, flat.len()),
+        vec![
+            DecimatedPolylineOp::Move(0, 5.0),
+            DecimatedPolylineOp::Line(3, 5.0),
+        ],
+        "flat multi-sample run must not collapse into a single-point Dot"
+    );
 }

@@ -343,7 +343,6 @@ pub fn validate_auto_match_fingerprint(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-const UTC8_OFFSET_MS: i64 = 8 * 3_600_000;
 const SOLO_WINDOW_MIN_DURATION_MS: u64 = 10 * 60_000;
 
 fn current_epoch_ms() -> u64 {
@@ -367,13 +366,12 @@ fn civil_from_days_ymd(z: i64) -> (i64, u32, u32) {
     (year, m as u32, d as u32)
 }
 
-pub fn format_utc8_datetime_full(ts_ms: u64) -> String {
+pub fn format_datetime_full_with_offset(ts_ms: u64, offset_min: i32) -> String {
     if ts_ms == 0 {
         return "—".to_string();
     }
-    let shifted_secs = (ts_ms as i64)
-        .saturating_add(UTC8_OFFSET_MS)
-        .div_euclid(1000);
+    let offset_ms = i64::from(offset_min) * 60_000;
+    let shifted_secs = (ts_ms as i64).saturating_add(offset_ms).div_euclid(1000);
     let days = shifted_secs.div_euclid(86_400);
     let rem = shifted_secs.rem_euclid(86_400);
     let (y, m, d) = civil_from_days_ymd(days);
@@ -382,19 +380,34 @@ pub fn format_utc8_datetime_full(ts_ms: u64) -> String {
     format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}")
 }
 
-pub fn format_utc8_datetime_compact(ts_ms: u64) -> String {
+pub fn format_datetime_compact_with_offset(ts_ms: u64, offset_min: i32) -> String {
     if ts_ms == 0 {
         return "—".to_string();
     }
-    let shifted_secs = (ts_ms as i64)
-        .saturating_add(UTC8_OFFSET_MS)
-        .div_euclid(1000);
+    let offset_ms = i64::from(offset_min) * 60_000;
+    let shifted_secs = (ts_ms as i64).saturating_add(offset_ms).div_euclid(1000);
     let days = shifted_secs.div_euclid(86_400);
     let rem = shifted_secs.rem_euclid(86_400);
     let (_, m, d) = civil_from_days_ymd(days);
     let hh = rem / 3600;
     let mm = (rem % 3600) / 60;
     format!("{m:02}-{d:02} {hh:02}:{mm:02}")
+}
+
+pub fn format_local_datetime_full(ts_ms: u64) -> String {
+    format_datetime_full_with_offset(ts_ms, ag_settings::local_timezone_offset_minutes())
+}
+
+pub fn format_local_datetime_compact(ts_ms: u64) -> String {
+    format_datetime_compact_with_offset(ts_ms, ag_settings::local_timezone_offset_minutes())
+}
+
+pub fn format_utc8_datetime_full(ts_ms: u64) -> String {
+    format_datetime_full_with_offset(ts_ms, 480)
+}
+
+pub fn format_utc8_datetime_compact(ts_ms: u64) -> String {
+    format_datetime_compact_with_offset(ts_ms, 480)
 }
 
 pub fn parse_solo_window_datetime_ms(raw: &str) -> Result<u64, String> {
@@ -506,7 +519,7 @@ pub fn default_weekly_pool_usd_for_tier(tier: &str) -> f64 {
 
 pub fn format_solo_window_range(sw: &crate::model::UsageSoloWindow) -> String {
     let end = match sw.end_ms {
-        Some(em) => format_utc8_datetime_compact(em),
+        Some(em) => format_local_datetime_compact(em),
         None => "持续独享中".to_string(),
     };
     let prefix = if sw.start_mode == "fingerprint_zero" {
@@ -514,13 +527,46 @@ pub fn format_solo_window_range(sw: &crate::model::UsageSoloWindow) -> String {
     } else {
         ""
     };
-    format!("{prefix}{} – {end}", format_utc8_datetime_full(sw.start_ms))
+    format!(
+        "{prefix}{} – {end}",
+        format_local_datetime_full(sw.start_ms)
+    )
 }
 
-pub fn compute_solo_window_preset(preset: &str, now_ms: u64) -> (String, String, &'static str) {
-    let shifted_secs = (now_ms as i64)
-        .saturating_add(UTC8_OFFSET_MS)
-        .div_euclid(1000);
+/// Formats the solo-window save/edit confirmation range using the same local-timezone offset
+/// that [`format_solo_window_range`] uses for display, so a window just shown or edited in the
+/// modal is confirmed in the same timezone. `start_mode == "fingerprint_zero"` yields a
+/// `指纹零点` prefix and no start timestamp; `end_ms == None` means the window is still open.
+pub fn format_solo_window_confirm_range_with_offset(
+    start_mode: &str,
+    start_ms: Option<u64>,
+    end_ms: Option<u64>,
+    offset_min: i32,
+) -> String {
+    let prefix = if start_mode == "fingerprint_zero" {
+        "指纹零点"
+    } else {
+        ""
+    };
+    let start = start_ms
+        .filter(|_| start_mode != "fingerprint_zero")
+        .map(|sm| format_datetime_compact_with_offset(sm, offset_min));
+    let end = end_ms.map(|em| format_datetime_compact_with_offset(em, offset_min));
+    match (start, end) {
+        (Some(s), Some(e)) => format!("{s} – {e}"),
+        (Some(s), None) => format!("{s} – 持续独享中"),
+        (None, Some(e)) => format!("{prefix} – {e}"),
+        (None, None) => format!("{prefix} – 持续独享中"),
+    }
+}
+
+pub fn compute_solo_window_preset_with_offset(
+    preset: &str,
+    now_ms: u64,
+    offset_min: i32,
+) -> (String, String, &'static str) {
+    let offset_ms = i64::from(offset_min) * 60_000;
+    let shifted_secs = (now_ms as i64).saturating_add(offset_ms).div_euclid(1000);
     let today_days = shifted_secs.div_euclid(86_400);
     match preset {
         "yesterday_dawn" => {
@@ -535,8 +581,8 @@ pub fn compute_solo_window_preset(preset: &str, now_ms: u64) -> (String, String,
             let end_ms = (now_ms / 60_000) * 60_000;
             let start_ms = end_ms.saturating_sub(2 * 3_600_000);
             (
-                format_utc8_datetime_full(start_ms),
-                format_utc8_datetime_full(end_ms),
+                format_datetime_full_with_offset(start_ms, offset_min),
+                format_datetime_full_with_offset(end_ms, offset_min),
                 "近 2 小时独享",
             )
         }
@@ -544,8 +590,8 @@ pub fn compute_solo_window_preset(preset: &str, now_ms: u64) -> (String, String,
             let end_ms = (now_ms / 60_000) * 60_000;
             let start_ms = end_ms.saturating_sub(4 * 3_600_000);
             (
-                format_utc8_datetime_full(start_ms),
-                format_utc8_datetime_full(end_ms),
+                format_datetime_full_with_offset(start_ms, offset_min),
+                format_datetime_full_with_offset(end_ms, offset_min),
                 "近 4 小时独享",
             )
         }
@@ -558,6 +604,14 @@ pub fn compute_solo_window_preset(preset: &str, now_ms: u64) -> (String, String,
             )
         }
     }
+}
+
+pub fn compute_solo_window_preset(preset: &str, now_ms: u64) -> (String, String, &'static str) {
+    compute_solo_window_preset_with_offset(
+        preset,
+        now_ms,
+        ag_settings::local_timezone_offset_minutes(),
+    )
 }
 
 pub fn format_auto_probe_status_summary(
@@ -1000,7 +1054,7 @@ fn unclaimed_short_code(fp: &UnclaimedFingerprint) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn usage_btn(
+pub(crate) fn usage_btn(
     id: impl Into<ElementId>,
     a11y_id: impl Into<SharedString>,
     label: impl Into<SharedString>,
@@ -1903,11 +1957,11 @@ impl ControlPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let start_s = format_utc8_datetime_full(sw.start_ms);
+        let start_s = format_local_datetime_full(sw.start_ms);
         let end_s = sw
             .end_ms
-            .map(format_utc8_datetime_full)
-            .unwrap_or_else(|| format_utc8_datetime_full(current_epoch_ms()));
+            .map(format_local_datetime_full)
+            .unwrap_or_else(|| format_local_datetime_full(current_epoch_ms()));
         let unbounded = sw.end_ms.is_none();
         let start_mode = if sw.start_mode == "fingerprint_zero" {
             "fingerprint_zero".to_string()
@@ -2121,9 +2175,7 @@ impl ControlPanelView {
         let dispatcher = self.settings_dispatcher.clone();
 
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { dispatcher("BatchAssignUsageAccount", payload) })
+            let res = crate::async_runtime::spawn_blocking(cx.background_executor(), move || { dispatcher("BatchAssignUsageAccount", payload) })
                 .await;
 
             if let Some(this) = this.upgrade() {
@@ -2305,9 +2357,7 @@ impl ControlPanelView {
         let short_code = modal.short_code.clone();
         let steps_count = modal.steps_count;
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { dispatcher(action_name, payload) })
+            let res = crate::async_runtime::spawn_blocking(cx.background_executor(), move || { dispatcher(action_name, payload) })
                 .await;
 
             if let Some(this) = this.upgrade() {
@@ -2373,9 +2423,7 @@ impl ControlPanelView {
         };
 
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { dispatcher("BindUsageCurrentAccount", payload) })
+            let res = crate::async_runtime::spawn_blocking(cx.background_executor(), move || { dispatcher("BindUsageCurrentAccount", payload) })
                 .await;
 
             if let Some(this) = this.upgrade() {
@@ -2539,10 +2587,10 @@ impl ControlPanelView {
         let label_for_msg = validated.label.clone();
         let payload = json!({ "account": validated });
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { dispatcher("SaveUsageAccount", payload) })
-                .await;
+            let res = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
+                dispatcher("SaveUsageAccount", payload)
+            })
+            .await;
 
             if let Some(this) = this.upgrade() {
                 this.update(cx, |panel, cx| {
@@ -2653,16 +2701,12 @@ impl ControlPanelView {
         obj.insert("note".into(), json!(note));
         let payload = Value::Object(obj);
 
-        let range_desc = match (start_ms, end_ms) {
-            (Some(sm), Some(em)) => format!(
-                "{} – {}",
-                format_utc8_datetime_compact(sm),
-                format_utc8_datetime_compact(em)
-            ),
-            (Some(sm), None) => format!("{} – 持续独享中", format_utc8_datetime_compact(sm)),
-            (None, Some(em)) => format!("指纹零点 – {}", format_utc8_datetime_compact(em)),
-            (None, None) => "指纹零点 – 持续独享中".to_string(),
-        };
+        let range_desc = format_solo_window_confirm_range_with_offset(
+            &modal.start_mode,
+            start_ms,
+            end_ms,
+            ag_settings::local_timezone_offset_minutes(),
+        );
         let summary_label = if is_edit {
             format!(
                 "已更新「{}」独享时段（{range_desc}）。",
@@ -2676,10 +2720,10 @@ impl ControlPanelView {
         };
 
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { dispatcher("SetUsageSoloWindow", payload) })
-                .await;
+            let res = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
+                dispatcher("SetUsageSoloWindow", payload)
+            })
+            .await;
 
             if let Some(this) = this.upgrade() {
                 this.update(cx, |panel, cx| {
@@ -2741,10 +2785,10 @@ impl ControlPanelView {
             "note": "快捷开启持续独享",
         });
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { dispatcher("SetUsageSoloWindow", payload) })
-                .await;
+            let res = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
+                dispatcher("SetUsageSoloWindow", payload)
+            })
+            .await;
             if let Some(this) = this.upgrade() {
                 this.update(cx, |panel, cx| {
                     panel.usage.action_busy = false;
@@ -2794,10 +2838,10 @@ impl ControlPanelView {
             "end_ms": now_ms,
         });
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { dispatcher("SetUsageSoloWindow", payload) })
-                .await;
+            let res = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
+                dispatcher("SetUsageSoloWindow", payload)
+            })
+            .await;
             if let Some(this) = this.upgrade() {
                 this.update(cx, |panel, cx| {
                     panel.usage.action_busy = false;
@@ -2849,10 +2893,10 @@ impl ControlPanelView {
         });
 
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { dispatcher("SetUsageSoloWindow", payload) })
-                .await;
+            let res = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
+                dispatcher("SetUsageSoloWindow", payload)
+            })
+            .await;
 
             if let Some(this) = this.upgrade() {
                 this.update(cx, |panel, cx| {
@@ -2898,12 +2942,10 @@ impl ControlPanelView {
         let dispatcher = self.settings_dispatcher.clone();
         let req_id = account_id.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    dispatcher("SetUsageActiveAccount", json!({ "account_id": req_id }))
-                })
-                .await;
+            let res = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
+                dispatcher("SetUsageActiveAccount", json!({ "account_id": req_id }))
+            })
+            .await;
 
             if let Some(this) = this.upgrade() {
                 this.update(cx, |panel, cx| {
@@ -2954,9 +2996,7 @@ impl ControlPanelView {
         let dispatcher = self.settings_dispatcher.clone();
         let req_id = account_id.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
+            let res = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
                     dispatcher("DeleteUsageAccount", json!({ "account_id": req_id }))
                 })
                 .await;
@@ -3009,9 +3049,7 @@ impl ControlPanelView {
         let dispatcher = self.settings_dispatcher.clone();
         let req_id = account_id.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
+            let res = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
                     dispatcher("ProbeUsageQuotaCli", json!({ "account_id": req_id }))
                 })
                 .await;
@@ -3146,9 +3184,7 @@ impl ControlPanelView {
         ];
 
         cx.spawn(async move |this, cx| {
-            let outcome = cx
-                .background_executor()
-                .spawn(async move {
+            let outcome = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
                     for (key, value) in updates {
                         let res = dispatcher(
                             "UpdateSettings",
@@ -3222,18 +3258,16 @@ impl ControlPanelView {
         let dispatcher = self.settings_dispatcher.clone();
         let req_id = snapshot_id.trim().to_string();
         cx.spawn(async move |this, cx| {
-            let reply = cx
-                .background_executor()
-                .spawn(async move {
-                    dispatcher(
-                        "SetUsageQuotaSoloClaimed",
-                        json!({
-                            "snapshot_id": req_id,
-                            "solo_claimed": solo_claimed,
-                        }),
-                    )
-                })
-                .await;
+            let reply = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
+                dispatcher(
+                    "SetUsageQuotaSoloClaimed",
+                    json!({
+                        "snapshot_id": req_id,
+                        "solo_claimed": solo_claimed,
+                    }),
+                )
+            })
+            .await;
 
             if let Some(this) = this.upgrade() {
                 this.update(cx, |panel, cx| {
@@ -3296,9 +3330,7 @@ impl ControlPanelView {
 
         let dispatcher = self.settings_dispatcher.clone();
         cx.spawn(async move |this, cx| {
-            let reply = cx
-                .background_executor()
-                .spawn(async move {
+            let reply = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
                     dispatcher(
                         "ResetUsageLedger",
                         json!({
@@ -3511,9 +3543,7 @@ impl ControlPanelView {
             "overrides": overrides,
         });
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { dispatcher("SaveUsagePricing", payload) })
+            let res = crate::async_runtime::spawn_blocking(cx.background_executor(), move || { dispatcher("SaveUsagePricing", payload) })
                 .await;
 
             if let Some(this) = this.upgrade() {
@@ -3558,10 +3588,10 @@ impl ControlPanelView {
 
         let dispatcher = self.settings_dispatcher.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { dispatcher("RebuildUsageIndex", json!({})) })
-                .await;
+            let res = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
+                dispatcher("RebuildUsageIndex", json!({}))
+            })
+            .await;
 
             if let Some(this) = this.upgrade() {
                 this.update(cx, |panel, cx| {
@@ -3622,10 +3652,10 @@ impl ControlPanelView {
         };
 
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { dispatcher("ExportUsage", payload) })
-                .await;
+            let res = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
+                dispatcher("ExportUsage", payload)
+            })
+            .await;
 
             if let Some(this) = this.upgrade() {
                 this.update(cx, |panel, cx| {
@@ -3728,13 +3758,12 @@ impl ControlPanelView {
             } else {
                 format!("默认周池参考 ${ref_pool_usd:.0}")
             };
-            let selected_formula = self
-                .usage
-                .selected_calibration_formula
-                .get(&acct_id)
-                .map(String::as_str)
-                .unwrap_or(default_formula)
-                .to_string();
+            let selected_formula = if self.usage.session_only_calibration.contains(&acct_id) {
+                "solo_5h_derived_weekly".into()
+            } else {
+                self.usage.selected_calibration_formula.get(&acct_id)
+                    .map(String::as_str).unwrap_or(default_formula).to_string()
+            };
 
             let effective_formula = if has_formula(&selected_formula) {
                 selected_formula.clone()
@@ -3785,9 +3814,13 @@ impl ControlPanelView {
                             })
                             .when(!available, |b| b.text_color(palette.text_disabled))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.usage
-                                    .selected_calibration_formula
-                                    .insert(aid.clone(), fid_owned.clone());
+                                if fid_owned == "solo_5h_derived_weekly" {
+                                    this.usage.session_only_calibration.insert(aid.clone());
+                                } else {
+                                    this.usage.session_only_calibration.remove(&aid);
+                                    this.usage.selected_calibration_formula.insert(aid.clone(), fid_owned.clone());
+                                    this.queue_ui_preferences_save(cx);
+                                }
                                 cx.notify();
                             }))
                         })),
@@ -5863,6 +5896,7 @@ impl ControlPanelView {
                                             .child(format!("{} · 重置 {reset_text}", snap.source)),
                                     ),
                             )
+                            .child(self.render_snapshot_delete(&snap.id, palette, cx))
                             .when(is_family, |row| {
                                 row.child(
                                     Checkbox::new(SharedString::from(format!(
@@ -5918,15 +5952,32 @@ impl ControlPanelView {
                         "usage.disclosure.snapshots",
                         LucideIcon::FileText,
                         "快照历史与独用窗口标记",
-                        "查看额度快照记录，并为家庭池标记独用窗口标定样本",
+                        "查看或删除单条额度快照，并为家庭池标记独用窗口标定样本",
                         expand_snaps,
                         palette,
                         cx.listener(|this, _, _, cx| {
                             this.usage.accounts_expand_snapshots =
                                 !this.usage.accounts_expand_snapshots;
+                            this.queue_ui_preferences_save(cx);
                             cx.notify();
                         }),
                     ))
+                    .when(
+                        expand_snaps && self.usage.snapshot_delete.succeeded(),
+                        |section| {
+                            section.child(
+                                div()
+                                    .id("usage-snapshot-delete-success")
+                                    .test_support()
+                                    .role(Role::Status)
+                                    .aria_label("已删除这条额度快照，并更新账本。")
+                                    .text_size(px(12.))
+                                    .text_color(palette.success_fg)
+                                    .px(px(12.))
+                                    .child("已删除这条额度快照，并更新账本。"),
+                            )
+                        },
+                    )
                     .when_some(snapshots_body, |this, body| this.child(body))
                     .child(div().w_full().h(px(1.)).bg(palette.hairline))
                     .child(Self::render_usage_disclosure_row(
@@ -5940,6 +5991,7 @@ impl ControlPanelView {
                         cx.listener(|this, _, _, cx| {
                             this.usage.accounts_expand_capsule =
                                 !this.usage.accounts_expand_capsule;
+                            this.queue_ui_preferences_save(cx);
                             cx.notify();
                         }),
                     ))
@@ -5956,6 +6008,7 @@ impl ControlPanelView {
                         cx.listener(|this, _, _, cx| {
                             this.usage.accounts_expand_maintenance =
                                 !this.usage.accounts_expand_maintenance;
+                            this.queue_ui_preferences_save(cx);
                             cx.notify();
                         }),
                     ))
@@ -8026,6 +8079,8 @@ impl ControlPanelView {
                                                             .as_mut()
                                                         {
                                                             m.cascade_subagents = *next;
+                                                            this.usage.assign_cascade_subagents = *next;
+                                                            this.queue_ui_preferences_save(cx);
                                                             cx.notify();
                                                         }
                                                     },

@@ -103,25 +103,34 @@ fn scrub_null_object_keys(value: &mut Value) {
     }
 }
 
-fn try_parse_ledger_value(raw: &Value) -> Option<UsageLedger> {
+pub(crate) fn usage_range_display_label(range: &str) -> &'static str {
+    match range {
+        "today" => "今日",
+        "24h" => "近 24 小时",
+        "7d" => "近 7 天",
+        "30d" => "近 30 天",
+        "all" => "全部",
+        _ => "自定义",
+    }
+}
+
+fn try_parse_ledger_owned(mut raw: Value) -> Option<UsageLedger> {
     let obj = raw.as_object()?;
     if obj.is_empty() || !obj.contains_key("active_account_id") {
         return None;
     }
-    let mut cleaned = raw.clone();
-    scrub_null_object_keys(&mut cleaned);
-    serde_json::from_value::<UsageLedger>(cleaned).ok()
+    scrub_null_object_keys(&mut raw);
+    serde_json::from_value::<UsageLedger>(raw).ok()
 }
 
 fn parse_dashboard_value(mut data: Value) -> Result<(UsageDashboard, Option<UsageLedger>), String> {
     let embedded_ledger = data
         .as_object_mut()
         .and_then(|obj| obj.remove("ledger"))
-        .and_then(|v| try_parse_ledger_value(&v));
+        .and_then(try_parse_ledger_owned);
     scrub_null_object_keys(&mut data);
-    let mut dashboard = serde_json::from_value::<UsageDashboard>(data)
+    let dashboard = serde_json::from_value::<UsageDashboard>(data)
         .map_err(|e| format!("用量仪表盘数据格式异常：{e}"))?;
-    dashboard.ledger = embedded_ledger.clone();
     Ok((dashboard, embedded_ledger))
 }
 
@@ -193,17 +202,18 @@ impl ControlPanelView {
 
         let dispatcher = self.settings_dispatcher.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { dispatcher("GetUsageLedger", json!({})) })
-                .await;
+            let res = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
+                dispatcher("GetUsageLedger", json!({}))
+            })
+            .await;
 
             if let Some(entity) = this.upgrade() {
                 entity.update(cx, |panel, cx| {
                     panel.usage.accounts_quiet_refreshing = false;
-                    if let Ok(val) = res
+                    if let Ok(mut val) = res
                         && val.get("ok").and_then(Value::as_bool) == Some(true)
-                        && let Some(ledger) = val.get("data").and_then(try_parse_ledger_value)
+                        && let Some(data) = val.as_object_mut().and_then(|o| o.remove("data"))
+                        && let Some(ledger) = try_parse_ledger_owned(data)
                     {
                         panel.usage.apply_refreshed_ledger(ledger);
                     }
@@ -215,11 +225,25 @@ impl ControlPanelView {
         .detach();
     }
 
+    pub(crate) fn sync_usage_ttl_views(&self, palette: PanelPalette, cx: &mut Context<Self>) {
+        let base_ttl = self.usage.dashboard.active_context.ttl_remaining_sec;
+        let loaded_at = self.usage.dashboard_loaded_at;
+        let src = self.usage.dashboard.active_context.ttl_source.as_str();
+        let warn_sec = self.usage.ttl_warn_sec;
+        self.usage_ttl_overview_view.update(cx, |view, cx| {
+            view.sync(base_ttl, loaded_at, src, warn_sec, palette, cx);
+        });
+        self.usage_ttl_cache_view.update(cx, |view, cx| {
+            view.sync(base_ttl, loaded_at, src, warn_sec, palette, cx);
+        });
+    }
+
     /// Starts or cancels the lightweight 1-second TTL countdown ticker (Overview) and
     /// the 5-second auto-probe countdown & quiet ledger refresher (Accounts).
-    /// Leaving the page or disabling the feature drops the tasks immediately.
+    /// Leaving the page, hiding the window, or disabling the feature drops the tasks immediately.
     pub(crate) fn sync_usage_ttl_timer(&mut self, cx: &mut Context<Self>) {
-        let should_run = self.state.page == Page::Usage
+        let should_run = self.window_visible
+            && self.state.page == Page::Usage
             && self.usage.sub_view == UsageSubView::Overview
             && self
                 .usage
@@ -233,7 +257,8 @@ impl ControlPanelView {
                     cx.background_executor().timer(Duration::from_secs(1)).await;
                     let keep_going = match this.upgrade() {
                         Some(entity) => entity.update(cx, |panel, cx| {
-                            let active = panel.state.page == Page::Usage
+                            let active = panel.window_visible
+                                && panel.state.page == Page::Usage
                                 && panel.usage.sub_view == UsageSubView::Overview
                                 && panel
                                     .usage
@@ -242,7 +267,9 @@ impl ControlPanelView {
                             if !active {
                                 panel._usage_ttl_timer = None;
                             }
-                            cx.notify();
+                            // Tick only the isolated child TTL pill entities (no root cx.notify()).
+                            panel.usage_ttl_overview_view.update(cx, |v, cx| v.tick(cx));
+                            panel.usage_ttl_cache_view.update(cx, |v, cx| v.tick(cx));
                             active
                         }),
                         None => false,
@@ -254,7 +281,7 @@ impl ControlPanelView {
             }));
         }
 
-        if !self.accounts_probe_timer_active() {
+        if !self.window_visible || !self.accounts_probe_timer_active() {
             self.accounts_probe_timer_gen = self.accounts_probe_timer_gen.wrapping_add(1);
             self._accounts_probe_timer = None;
         } else if self._accounts_probe_timer.is_none() {
@@ -268,7 +295,8 @@ impl ControlPanelView {
                             if panel.accounts_probe_timer_gen != timer_gen {
                                 return false;
                             }
-                            let active = panel.accounts_probe_timer_active();
+                            let active =
+                                panel.window_visible && panel.accounts_probe_timer_active();
                             if !active {
                                 panel.accounts_probe_timer_gen =
                                     panel.accounts_probe_timer_gen.wrapping_add(1);
@@ -307,25 +335,33 @@ impl ControlPanelView {
     }
 
     pub fn reload_usage_dashboard(&mut self, force_refresh: bool, cx: &mut Context<Self>) {
-        if self.usage.loading {
+        if self.usage.loading || self.usage.snapshot_delete.is_submitting() {
             return;
         }
         self.usage.loading = true;
         cx.notify();
 
         let dispatcher = self.settings_dispatcher.clone();
-        let dashboard_payload = build_dashboard_query_payload(
-            &self.usage.filters,
-            &self.usage.speed_mode,
-            force_refresh,
-        );
+        let filters = self.usage.query_filters();
+        let speed_mode = self.usage.speed_mode.clone();
+        let dashboard_payload = build_dashboard_query_payload(&filters, &speed_mode, force_refresh);
 
         cx.spawn(async move |this, cx| {
-            let (dash_res, ledger_res, settings_res) = cx
-                .background_executor()
-                .spawn(async move {
+            let (dash_res, ledger_res, settings_res) =
+                crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
                     let d = dispatcher("GetUsageDashboard", dashboard_payload);
-                    let l = dispatcher("GetUsageLedger", json!({}));
+                    let has_embedded_ledger = d
+                        .as_ref()
+                        .ok()
+                        .filter(|v| v.get("ok").and_then(Value::as_bool) == Some(true))
+                        .and_then(|v| v.pointer("/data/ledger"))
+                        .and_then(Value::as_object)
+                        .is_some_and(|o| o.contains_key("active_account_id"));
+                    let l = if has_embedded_ledger {
+                        None
+                    } else {
+                        Some(dispatcher("GetUsageLedger", json!({})))
+                    };
                     let s = dispatcher("GetSettings", json!({}));
                     (d, l, s)
                 })
@@ -334,6 +370,13 @@ impl ControlPanelView {
             if let Some(this) = this.upgrade() {
                 this.update(cx, |panel, cx| {
                     panel.usage.loading = false;
+                    if panel.state.page == Page::Usage
+                        && (panel.usage.query_filters() != filters
+                            || panel.usage.speed_mode != speed_mode)
+                    {
+                        panel.reload_usage_dashboard(false, cx);
+                        return;
+                    }
 
                     // 1. Sync `usage.*` overlay & warning threshold config from GetSettings if present.
                     if let Ok(settings_val) = &settings_res
@@ -385,32 +428,59 @@ impl ControlPanelView {
                         }
                     }
 
-                    // 2. Parse GetUsageDashboard & GetUsageLedger without ever fabricating data on error.
-                    let explicit_ledger = match &ledger_res {
-                        Ok(val) if val.get("ok").and_then(Value::as_bool) == Some(true) => {
-                            val.get("data").and_then(try_parse_ledger_value)
+                    // 2. Parse GetUsageDashboard (consuming embedded ledger) and fallback ledger only if requested.
+                    let explicit_ledger = match ledger_res {
+                        Some(Ok(mut val))
+                            if val.get("ok").and_then(Value::as_bool) == Some(true) =>
+                        {
+                            val.as_object_mut()
+                                .and_then(|o| o.remove("data"))
+                                .and_then(try_parse_ledger_owned)
+                                .map(Ok)
                         }
-                        _ => None,
+                        Some(other) => extract_reply_error(&other, "读取账号账本失败。").map(Err),
+                        None => None,
+                    };
+                    let mut ledger_err_opt: Option<String> = None;
+                    let explicit_ledger_ok = match explicit_ledger {
+                        Some(Ok(l)) => Some(l),
+                        Some(Err(e)) => {
+                            ledger_err_opt = Some(e);
+                            None
+                        }
+                        None => None,
                     };
 
                     if let Some(err_msg) =
                         extract_reply_error(&dash_res, "读取用量统计失败，请检查本地索引或配置。")
                     {
-                        if let Some(ledger) = explicit_ledger {
+                        if let Some(ledger) = explicit_ledger_ok {
                             panel.usage.ledger = ledger;
                         }
                         panel.usage.banner = Some((SemanticTone::Danger, err_msg));
-                    } else if let Ok(val) = dash_res {
-                        let raw_data = val.get("data").cloned().unwrap_or_else(|| json!({}));
+                    } else if let Ok(mut val) = dash_res {
+                        let raw_data = val
+                            .as_object_mut()
+                            .and_then(|o| o.remove("data"))
+                            .unwrap_or_else(|| json!({}));
                         match parse_dashboard_value(raw_data) {
-                            Ok((mut dashboard, embedded_ledger)) => {
-                                if let Some(ledger) = explicit_ledger.or(embedded_ledger) {
-                                    dashboard.ledger = Some(ledger.clone());
+                            Ok((dashboard, embedded_ledger)) => {
+                                panel.usage.dashboard = dashboard;
+                                let ledger = explicit_ledger_ok.or(embedded_ledger);
+                                let ledger_known = ledger.is_some();
+                                if let Some(ledger) = ledger {
                                     panel.usage.apply_refreshed_ledger(ledger);
                                 }
-                                panel.usage.dashboard = dashboard;
+                                if panel.reconcile_usage_preferences(ledger_known, cx)
+                                    && panel.state.page == Page::Usage
+                                {
+                                    panel.reload_usage_dashboard(false, cx);
+                                    return;
+                                }
                                 panel.usage.dashboard_loaded_at = Some(Instant::now());
                                 panel.usage.loaded = true;
+                                let palette = PanelPalette::of(cx);
+                                panel.sync_usage_ttl_views(palette, cx);
                                 panel.sync_usage_ttl_timer(cx);
                                 if matches!(panel.usage.banner, Some((SemanticTone::Danger, _))) {
                                     panel.usage.banner = None;
@@ -445,7 +515,7 @@ impl ControlPanelView {
                                 }
                             }
                             Err(parse_err) => {
-                                if let Some(ledger) = explicit_ledger {
+                                if let Some(ledger) = explicit_ledger_ok {
                                     panel.usage.ledger = ledger;
                                 }
                                 panel.usage.banner = Some((SemanticTone::Danger, parse_err));
@@ -453,7 +523,7 @@ impl ControlPanelView {
                         }
                     }
 
-                    if let Some(ledger_err) = extract_reply_error(&ledger_res, "读取账号账本失败。")
+                    if let Some(ledger_err) = ledger_err_opt
                         && panel.usage.banner.is_none()
                     {
                         panel.usage.banner = Some((SemanticTone::Warning, ledger_err));
@@ -494,12 +564,10 @@ impl ControlPanelView {
         let dispatcher = self.settings_dispatcher.clone();
         let req_id = trimmed;
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(
-                    async move { dispatcher("GetUsageSession", json!({ "session_id": req_id })) },
-                )
-                .await;
+            let res = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
+                dispatcher("GetUsageSession", json!({ "session_id": req_id }))
+            })
+            .await;
 
             if let Some(this) = this.upgrade() {
                 this.update(cx, |panel, cx| {
@@ -507,8 +575,11 @@ impl ControlPanelView {
                     if let Some(err_msg) = extract_reply_error(&res, "读取会话钻取详情失败。")
                     {
                         panel.usage.banner = Some((SemanticTone::Danger, err_msg));
-                    } else if let Ok(val) = res {
-                        let raw_data = val.get("data").cloned().unwrap_or_else(|| json!({}));
+                    } else if let Ok(mut val) = res {
+                        let raw_data = val
+                            .as_object_mut()
+                            .and_then(|o| o.remove("data"))
+                            .unwrap_or_else(|| json!({}));
                         match parse_session_detail_value(raw_data) {
                             Ok(Some(detail)) => {
                                 if panel.usage.selected_session_id.as_deref()
@@ -557,8 +628,14 @@ impl ControlPanelView {
         turn: u32,
         cx: &mut Context<Self>,
     ) {
+        let range_changed = self.usage.active_range() != self.usage.sessions_range;
         self.usage.sub_view = UsageSubView::Sessions;
         self.usage.sessions_detail_tab = crate::usage_state::SessionDetailTab::Turns;
+        self.record_page_preference(cx);
+        self.queue_ui_preferences_save(cx);
+        if range_changed && !self.state.startup_error {
+            self.reload_usage_dashboard(false, cx);
+        }
         self.usage.highlighted_turn = Some(turn);
         self.usage.expanded_turns.insert(turn);
 
@@ -599,10 +676,10 @@ impl ControlPanelView {
 
         let dispatcher = self.settings_dispatcher.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { dispatcher("RebuildUsageIndex", json!({})) })
-                .await;
+            let res = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
+                dispatcher("RebuildUsageIndex", json!({}))
+            })
+            .await;
 
             if let Some(this) = this.upgrade() {
                 this.update(cx, |panel, cx| {
@@ -649,6 +726,7 @@ impl ControlPanelView {
     fn set_usage_speed_mode(&mut self, mode: &'static str, cx: &mut Context<Self>) {
         if self.usage.speed_mode != mode {
             self.usage.speed_mode = mode.to_string();
+            self.queue_ui_preferences_save(cx);
             self.usage.dashboard.speed_mode = mode.to_string();
             cx.notify();
             if !self.usage.loading && !self.state.startup_error {
@@ -658,8 +736,14 @@ impl ControlPanelView {
     }
 
     fn set_usage_range(&mut self, range: &'static str, cx: &mut Context<Self>) {
-        if self.usage.filters.range != range {
-            self.usage.filters.range = range.to_string();
+        let active = if self.usage.sub_view == UsageSubView::Sessions {
+            &mut self.usage.sessions_range
+        } else {
+            &mut self.usage.filters.range
+        };
+        if active != range {
+            *active = range.to_string();
+            self.queue_ui_preferences_save(cx);
             cx.notify();
             if !self.usage.loading && !self.state.startup_error {
                 self.reload_usage_dashboard(false, cx);
@@ -670,6 +754,7 @@ impl ControlPanelView {
     fn set_usage_account_filter(&mut self, account_id: String, cx: &mut Context<Self>) {
         if self.usage.filters.account_id != account_id {
             self.usage.filters.account_id = account_id;
+            self.queue_ui_preferences_save(cx);
             cx.notify();
             if !self.usage.loading && !self.state.startup_error {
                 self.reload_usage_dashboard(false, cx);
@@ -691,6 +776,7 @@ impl ControlPanelView {
         let next = options[(current_idx + 1) % options.len()].clone();
         if self.usage.filters.model != next {
             self.usage.filters.model = next;
+            self.queue_ui_preferences_save(cx);
             cx.notify();
             if !self.usage.loading && !self.state.startup_error {
                 self.reload_usage_dashboard(false, cx);
@@ -712,6 +798,7 @@ impl ControlPanelView {
         let next = options[(current_idx + 1) % options.len()].clone();
         if self.usage.filters.workspace != next {
             self.usage.filters.workspace = next;
+            self.queue_ui_preferences_save(cx);
             cx.notify();
             if !self.usage.loading && !self.state.startup_error {
                 self.reload_usage_dashboard(false, cx);
@@ -727,6 +814,7 @@ impl ControlPanelView {
         };
         if self.usage.filters.lifecycle_state != next {
             self.usage.filters.lifecycle_state = next.to_string();
+            self.queue_ui_preferences_save(cx);
             cx.notify();
             if !self.usage.loading && !self.state.startup_error {
                 self.reload_usage_dashboard(false, cx);
@@ -738,6 +826,7 @@ impl ControlPanelView {
         let next = tag.trim();
         if self.usage.filters.tag != next {
             self.usage.filters.tag = next.to_string();
+            self.queue_ui_preferences_save(cx);
             cx.notify();
             if !self.usage.loading && !self.state.startup_error {
                 self.reload_usage_dashboard(false, cx);
@@ -747,6 +836,7 @@ impl ControlPanelView {
 
     pub fn toggle_usage_include_excluded(&mut self, cx: &mut Context<Self>) {
         self.usage.filters.include_excluded = !self.usage.filters.include_excluded;
+        self.queue_ui_preferences_save(cx);
         cx.notify();
         if !self.usage.loading && !self.state.startup_error {
             self.reload_usage_dashboard(false, cx);
@@ -754,9 +844,17 @@ impl ControlPanelView {
     }
 
     fn reset_usage_filters(&mut self, cx: &mut Context<Self>) {
-        let defaults = UsageFilters::default();
-        if self.usage.filters != defaults {
+        let sessions = self.usage.sub_view == UsageSubView::Sessions;
+        let mut defaults = UsageFilters::default();
+        if sessions {
+            defaults.range.clone_from(&self.usage.filters.range);
+        }
+        if self.usage.filters != defaults || (sessions && self.usage.sessions_range != "all") {
             self.usage.filters = defaults;
+            if sessions {
+                self.usage.sessions_range = "all".into();
+            }
+            self.queue_ui_preferences_save(cx);
             cx.notify();
             if !self.usage.loading && !self.state.startup_error {
                 self.reload_usage_dashboard(false, cx);
@@ -840,7 +938,7 @@ impl ControlPanelView {
     ) -> impl IntoElement + use<> {
         let _ = window;
         let busy = self.usage.loading;
-        let current_range = self.usage.filters.range.as_str();
+        let current_range = self.usage.active_range();
         let current_acct = self.usage.filters.account_id.as_str();
         let current_lifecycle = if self.usage.filters.lifecycle_state.trim().is_empty() {
             "all"
@@ -849,7 +947,11 @@ impl ControlPanelView {
         };
         let current_tag = self.usage.filters.tag.trim();
         let include_excluded = self.usage.filters.include_excluded;
-        let has_non_default = self.usage.filters != UsageFilters::default();
+        let mut defaults = UsageFilters::default();
+        if self.usage.sub_view == UsageSubView::Sessions {
+            defaults.range = "all".into();
+        }
+        let has_non_default = self.usage.query_filters() != defaults;
 
         let model_label = if self.usage.filters.model.is_empty() {
             "模型: 全部".to_string()
@@ -1366,19 +1468,7 @@ impl ControlPanelView {
             } else {
                 format!("{:.1}%", kpis.cache_hit_rate)
             };
-        let eff_ttl = self.usage.effective_ttl_remaining_sec();
-        let ttl_label = if let Some(sec) = eff_ttl {
-            let mins = sec / 60;
-            let rem = sec % 60;
-            let src = crate::usage_charts::translate_ttl_source(&ctx.ttl_source);
-            format!("TTL {mins}m {rem:02}s · {src}")
-        } else {
-            format!(
-                "TTL — · {}",
-                crate::usage_charts::translate_ttl_source(&ctx.ttl_source)
-            )
-        };
-        let ttl_warn = crate::usage_charts::is_ttl_warning(eff_ttl, self.usage.ttl_warn_sec);
+        self.sync_usage_ttl_views(palette, cx);
 
         let cost_val = format!("${:.2}", kpis.cost_usd_est);
         let cost_detail = format!(
@@ -1519,18 +1609,7 @@ impl ControlPanelView {
                                     .text_color(palette.text_primary)
                                     .child(cache_val),
                             )
-                            .child(
-                                div()
-                                    .id("usage-overview-ttl-pill")
-                                    .test_support()
-                                    .text_size(px(12.))
-                                    .text_color(if ttl_warn {
-                                        palette.warning_fg
-                                    } else {
-                                        palette.text_muted
-                                    })
-                                    .child(ttl_label),
-                            ),
+                            .child(self.usage_ttl_overview_view.clone()),
                     )
                     .child(
                         v_flex()
@@ -1766,6 +1845,7 @@ impl ControlPanelView {
                                     cx.listener(|this, _, _, cx| {
                                         this.usage.overview_filters_open =
                                             !this.usage.overview_filters_open;
+                                        this.queue_ui_preferences_save(cx);
                                         cx.notify();
                                     }),
                                 )
@@ -1792,6 +1872,7 @@ impl ControlPanelView {
             }
             UsageSubView::Sessions => {
                 let filters_open = self.usage.sessions_filters_open;
+                let range_label = usage_range_display_label(&self.usage.sessions_range);
                 h_flex()
                     .w_full()
                     .flex_shrink_0()
@@ -1809,6 +1890,28 @@ impl ControlPanelView {
                                     .font_weight(gpui_kit::FontWeight::BOLD)
                                     .text_color(palette.text_primary)
                                     .child("对话记录"),
+                            )
+                            .child(
+                                Self::build_button_owned(
+                                    "usage-sessions-range-badge",
+                                    SharedString::from(format!("范围 · {range_label}")),
+                                    PanelBtnStyle::Secondary,
+                                    true,
+                                    palette,
+                                    cx,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.usage.sessions_filters_open =
+                                            !this.usage.sessions_filters_open;
+                                        this.queue_ui_preferences_save(cx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .accessibility_id("usage.sessions.range_badge")
+                                .accessibility_label(format!(
+                                    "当前时间范围：{range_label}，点击展开或收起筛选栏"
+                                ))
+                                .h(px(24.))
+                                .px(px(8.)),
                             )
                             .child(
                                 div()
@@ -1837,6 +1940,7 @@ impl ControlPanelView {
                                     cx.listener(|this, _, _, cx| {
                                         this.usage.sessions_filters_open =
                                             !this.usage.sessions_filters_open;
+                                        this.queue_ui_preferences_save(cx);
                                         cx.notify();
                                     }),
                                 )
@@ -2096,6 +2200,7 @@ impl ControlPanelView {
                                 cx.listener(|this, _, _, cx| {
                                     this.usage.overview_expand_context =
                                         !this.usage.overview_expand_context;
+                                    this.queue_ui_preferences_save(cx);
                                     cx.notify();
                                 }),
                             ))
@@ -2112,6 +2217,7 @@ impl ControlPanelView {
                                 cx.listener(|this, _, _, cx| {
                                     this.usage.overview_expand_cache =
                                         !this.usage.overview_expand_cache;
+                                    this.queue_ui_preferences_save(cx);
                                     cx.notify();
                                 }),
                             ))
@@ -2128,6 +2234,7 @@ impl ControlPanelView {
                                 cx.listener(|this, _, _, cx| {
                                     this.usage.overview_expand_models =
                                         !this.usage.overview_expand_models;
+                                    this.queue_ui_preferences_save(cx);
                                     cx.notify();
                                 }),
                             ))

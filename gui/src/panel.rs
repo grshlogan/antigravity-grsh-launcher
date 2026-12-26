@@ -34,16 +34,19 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     px,
 };
-use std::{
-    path::PathBuf,
-    sync::{Arc, mpsc::Receiver},
-    time::Duration,
-};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 pub const DEFAULT_WINDOW_WIDTH: f32 = 1180.0;
 pub const DEFAULT_WINDOW_HEIGHT: f32 = 840.0;
 pub const MIN_WINDOW_WIDTH: f32 = 1040.0;
 pub const MIN_WINDOW_HEIGHT: f32 = 840.0;
+
+const TRAFFIC_X_LABELS: [&str; 60] = [
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
+    "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32",
+    "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46", "47", "48",
+    "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59",
+];
 
 pub type ActionDispatcher = Arc<dyn Fn(Action) -> Result<(), String> + Send + Sync>;
 
@@ -69,6 +72,7 @@ pub struct ControlPanelView {
     pub(crate) settings_inputs: SettingsInputs,
     pub(crate) usage: crate::usage_state::UsagePageState,
     pub(crate) usage_inputs: crate::usage_settings::UsageInputs,
+    pub(crate) ui_prefs: crate::ui_prefs_sync::UiPrefsSync,
     pub(crate) update: crate::update_window::UpdateState,
     pub(crate) update_window_handle: Option<gpui_kit::AnyWindowHandle>,
     pub(crate) update_window_opening: bool,
@@ -89,13 +93,22 @@ pub struct ControlPanelView {
     pub(crate) accounts_probe_timer_gen: u64,
     pub(crate) _update_check_timer: Option<Task<()>>,
     pub(crate) update_check_timer_gen: u64,
+    pub(crate) window_visible: bool,
+    pub(crate) pending_visible_refresh: bool,
+    pub(crate) connections_table_dirty: bool,
+    pub(crate) usage_ttl_overview_view: Entity<crate::usage_ttl_view::UsageTtlPillView>,
+    pub(crate) usage_ttl_cache_view: Entity<crate::usage_ttl_view::UsageTtlPillView>,
+    pub(crate) curve_readout_view: Entity<crate::usage_curve_view::CurveReadoutView>,
+    pub(crate) curve_crosshair_ctx: Entity<crate::usage_curve_view::CurveCrosshairView>,
+    pub(crate) curve_crosshair_cache: Entity<crate::usage_curve_view::CurveCrosshairView>,
+    pub(crate) curve_crosshair_speed: Entity<crate::usage_curve_view::CurveCrosshairView>,
 }
 
 impl ControlPanelView {
     pub fn new(
         root: Option<PathBuf>,
         dispatcher: ActionDispatcher,
-        events: Option<Receiver<Event>>,
+        events: Option<crate::async_runtime::EventReceiver<Event>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -120,7 +133,7 @@ impl ControlPanelView {
         root: Option<PathBuf>,
         dispatcher: ActionDispatcher,
         settings_dispatcher: SettingsDispatcher,
-        events: Option<Receiver<Event>>,
+        events: Option<crate::async_runtime::EventReceiver<Event>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -191,41 +204,61 @@ impl ControlPanelView {
             },
         ));
 
+        let initial_palette = PanelPalette::of(cx);
+        let usage_ttl_overview_view = cx.new(|_| {
+            crate::usage_ttl_view::UsageTtlPillView::new(
+                crate::usage_ttl_view::TtlPillStyle::OverviewCompact,
+                initial_palette,
+            )
+        });
+        let usage_ttl_cache_view = cx.new(|_| {
+            crate::usage_ttl_view::UsageTtlPillView::new(
+                crate::usage_ttl_view::TtlPillStyle::CacheDiagSoftPill,
+                initial_palette,
+            )
+        });
+        let curve_readout_view = cx.new(|_| crate::usage_curve_view::CurveReadoutView::new());
+        let curve_crosshair_ctx = cx.new(|_| crate::usage_curve_view::CurveCrosshairView::new());
+        let curve_crosshair_cache = cx.new(|_| crate::usage_curve_view::CurveCrosshairView::new());
+        let curve_crosshair_speed = cx.new(|_| crate::usage_curve_view::CurveCrosshairView::new());
+
+        let weak_for_vis = cx.entity().downgrade();
+        subscriptions.push(window.observe_window_visibility(move |visibility, _, cx| {
+            let visible = visibility.is_visible();
+            let _ = weak_for_vis.update(cx, |panel, cx| {
+                if panel.window_visible == visible {
+                    return;
+                }
+                panel.window_visible = visible;
+                panel.sync_usage_ttl_timer(cx);
+                if visible {
+                    if panel.connections_table_dirty {
+                        panel.connections_table_dirty = false;
+                        panel.sync_connections_table(cx);
+                    }
+                    if panel.pending_visible_refresh {
+                        panel.pending_visible_refresh = false;
+                        cx.notify();
+                    }
+                }
+            });
+        }));
+
         let poller = events.map(|rx| {
             cx.spawn_in(window, async move |this, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(80))
-                        .await;
-                    let mut drained = Vec::new();
-                    let mut disconnected = false;
-                    loop {
-                        match rx.try_recv() {
-                            Ok(ev) => drained.push(ev),
-                            Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                                disconnected = true;
-                                break;
-                            }
+                while let Some(drained) = rx.recv_batch().await {
+                    let updated = this.update_in(cx, |panel, window, cx| {
+                        for ev in drained {
+                            panel.apply_event(ev, window, cx);
                         }
-                    }
-                    if !drained.is_empty() {
-                        let updated = this.update_in(cx, |panel, window, cx| {
-                            for ev in drained {
-                                panel.apply_event(ev, window, cx);
-                            }
-                        });
-                        if updated.is_err() {
-                            break;
-                        }
-                    }
-                    if disconnected {
-                        let _ = this.update_in(cx, |panel, _, cx| {
-                            panel.on_worker_disconnected(cx);
-                        });
+                    });
+                    if updated.is_err() {
                         break;
                     }
                 }
+                let _ = this.update_in(cx, |panel, _, cx| {
+                    panel.on_worker_disconnected(cx);
+                });
             })
         });
 
@@ -242,6 +275,7 @@ impl ControlPanelView {
             settings_inputs,
             usage: crate::usage_state::UsagePageState::new(),
             usage_inputs,
+            ui_prefs: Default::default(),
             update: crate::update_window::UpdateState::default(),
             update_window_handle: None,
             update_window_opening: false,
@@ -262,6 +296,15 @@ impl ControlPanelView {
             accounts_probe_timer_gen: 0,
             _update_check_timer: None,
             update_check_timer_gen: 0,
+            window_visible: window.is_visible(),
+            pending_visible_refresh: false,
+            connections_table_dirty: false,
+            usage_ttl_overview_view,
+            usage_ttl_cache_view,
+            curve_readout_view,
+            curve_crosshair_ctx,
+            curve_crosshair_cache,
+            curve_crosshair_speed,
         }
     }
 
@@ -301,8 +344,26 @@ impl ControlPanelView {
         };
 
         let root_for_settings = root.clone();
+        let deleted_preview_snapshots =
+            std::sync::Mutex::new(std::collections::BTreeSet::<String>::new());
         let settings_dispatcher: SettingsDispatcher = Arc::new(move |action, payload| {
-            let (dashboard, detail) = crate::usage_state::sample_mock_dashboard();
+            let deleted = deleted_preview_snapshots
+                .lock()
+                .map_err(|_| "预览账本不可用。".to_string())?;
+            let (mut dashboard, detail) = crate::usage_state::sample_mock_dashboard();
+            if let Some(ledger) = dashboard.ledger.as_mut() {
+                ledger
+                    .quota_snapshots
+                    .retain(|snapshot| !deleted.contains(&snapshot.id));
+                ledger
+                    .solo_claimed_snapshot_ids
+                    .retain(|id| !deleted.contains(id));
+            }
+            let mut deleted = Some(deleted);
+            // Do not hold the preview lock across unrelated dispatcher operations.
+            if action != "DeleteUsageQuotaSnapshot" {
+                drop(deleted.take());
+            }
             match action {
                 "GetUsageDashboard" => Ok(serde_json::json!({
                     "ok": true,
@@ -317,6 +378,30 @@ impl ControlPanelView {
                     "ok": true,
                     "data": dashboard.ledger,
                 })),
+                "DeleteUsageQuotaSnapshot" => {
+                    let mut ledger = dashboard.ledger.unwrap_or_default();
+                    let id = payload["id"].as_str().unwrap_or_default();
+                    if !ledger
+                        .quota_snapshots
+                        .iter()
+                        .any(|snapshot| snapshot.id == id)
+                    {
+                        return Ok(serde_json::json!({
+                            "ok": false, "error": {"code": "USAGE_SNAPSHOT_NOT_FOUND"},
+                        }));
+                    }
+                    deleted
+                        .as_mut()
+                        .expect("deletion holds the preview lock")
+                        .insert(id.to_string());
+                    ledger.quota_snapshots.retain(|snapshot| snapshot.id != id);
+                    ledger
+                        .solo_claimed_snapshot_ids
+                        .retain(|snapshot_id| snapshot_id != id);
+                    Ok(
+                        serde_json::json!({"ok": true, "data": {"deleted_id": id, "ledger": ledger}}),
+                    )
+                }
                 "SetUsageQuotaSoloClaimed" => {
                     let mut ledger = dashboard.ledger.unwrap_or_default();
                     let snap_id = payload
@@ -704,6 +789,7 @@ impl ControlPanelView {
         for &(up, down) in sample_curve {
             view.state.history.push_back((up, down));
         }
+        view.state.sync_traffic_series_cache();
         view.state.chart_max_bytes = 214_000.0 * 1.1;
         view.settings.initial_modules.hotspot = true;
         view.settings.initial_modules.firefox = true;
@@ -752,12 +838,12 @@ impl ControlPanelView {
         let prev_hotspot_running = self.state.status.hotspot_running;
         let prev_hotspot_session_active = self.state.status.hotspot_session_active;
 
-        let sync_selects = self.state.apply_event(event);
+        let (sync_selects, ui_changed, connections_changed) = self.state.apply_event_changed(event);
+        if !ui_changed {
+            return;
+        }
         if sync_selects {
             self.sync_proxy_profile_select(window, cx);
-        }
-        if is_metrics || is_status {
-            self.sync_connections_table(cx);
         }
         self.clear_close_notice_if_idle();
         if is_status && self.state.status_known && self.settings.loaded {
@@ -777,6 +863,16 @@ impl ControlPanelView {
                     self.refresh_settings_snapshot(window, cx);
                 }
             }
+        }
+        if !self.window_visible {
+            self.pending_visible_refresh = true;
+            if connections_changed || is_metrics {
+                self.connections_table_dirty |= connections_changed;
+            }
+            return;
+        }
+        if connections_changed {
+            self.sync_connections_table(cx);
         }
         cx.notify();
     }
@@ -807,10 +903,10 @@ impl ControlPanelView {
         self.cli_integration_loading = true;
         let dispatcher = self.settings_dispatcher.clone();
         cx.spawn(async move |this, cx| {
-            let reply = cx
-                .background_executor()
-                .spawn(async move { dispatcher("GetCliIntegration", serde_json::json!({})) })
-                .await;
+            let reply = crate::async_runtime::spawn_blocking(cx.background_executor(), move || {
+                dispatcher("GetCliIntegration", serde_json::json!({}))
+            })
+            .await;
             if let Some(entity) = this.upgrade() {
                 entity.update(cx, |panel, cx| {
                     panel.cli_integration_loading = false;
@@ -879,6 +975,11 @@ impl ControlPanelView {
     }
 
     pub fn handle_close_request(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.ui_preferences_block_close(cx) {
+            self.close_blocked_notice = Some("正在保存界面偏好，请稍候再关闭面板。".into());
+            cx.notify();
+            return false;
+        }
         if self.state.can_close_window()
             && !self.settings.is_busy()
             && !self.usage.is_busy()
@@ -1105,6 +1206,7 @@ impl ControlPanelView {
         if self.state.page != page {
             self.clear_cli_copied_notice();
             self.state.page = page;
+            self.record_page_preference(cx);
             if page == Page::Settings && !self.settings.is_busy() {
                 if !self.settings.loaded {
                     self.reload_settings_all(Vec::new(), window, cx);
@@ -1127,12 +1229,16 @@ impl ControlPanelView {
     ) {
         let page_changed = self.state.page != Page::Usage;
         let view_changed = self.usage.sub_view != sub_view;
+        let old_range = self.usage.active_range().to_string();
         self.state.page = Page::Usage;
         self.usage.sub_view = sub_view;
-        if (page_changed || !self.usage.loaded) && !self.usage.loading {
+        if (page_changed || !self.usage.loaded || self.usage.active_range() != old_range)
+            && !self.usage.loading
+        {
             self.reload_usage_dashboard(false, cx);
         }
         if page_changed || view_changed {
+            self.record_page_preference(cx);
             self.clear_cli_copied_notice();
             self.sync_usage_ttl_timer(cx);
             cx.notify();
@@ -1192,6 +1298,7 @@ impl ControlPanelView {
     fn select_protocol_filter(&mut self, filter: ProtocolFilter, cx: &mut Context<Self>) {
         if self.state.protocol_filter != filter {
             self.state.protocol_filter = filter;
+            self.queue_ui_preferences_save(cx);
             self.sync_connections_table(cx);
             cx.notify();
         }
@@ -1213,7 +1320,8 @@ impl ControlPanelView {
     }
 
     fn switch_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
-        set_panel_theme_mode(mode, self.root.as_deref(), cx);
+        set_panel_theme_mode(mode, cx);
+        self.queue_ui_preferences_save(cx);
         cx.notify();
     }
 
@@ -2808,6 +2916,14 @@ impl ControlPanelView {
                                 }),
                         ),
                     )
+                    .when_some(
+                        crate::hotspot_diag_view::render_hotspot_diagnostics(
+                            "overview-hotspot-diagnostics",
+                            &self.state.status,
+                            palette,
+                        ),
+                        |row, diagnostics| row.child(diagnostics),
+                    )
             })
             .child(div().w_full().h(px(1.)).bg(palette.hairline))
             .child(
@@ -3043,7 +3159,7 @@ impl ControlPanelView {
                     AreaChart::new(series)
                         .id("traffic-area-chart")
                         .accessibility_label("60秒实时下载与上传流量曲线")
-                        .x(|sample| sample.index.to_string())
+                        .x(|sample| TRAFFIC_X_LABELS.get(sample.index).copied().unwrap_or(""))
                         .y(|sample| sample.download)
                         .stroke(palette.chart_download)
                         .fill(down_fill)

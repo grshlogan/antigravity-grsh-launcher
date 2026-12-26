@@ -25,6 +25,13 @@ preserve_dev_toolchains = true
 inherit_git_config = false
 # Default true: ag-cli.exe intercepts interactive/login auth and forces --no-browser auth-code flow.
 cli_force_auth_code = true
+# Manage guarded shell profile blocks inside data/antigravity-home so child shells
+# (pwsh, powershell, Git Bash) restore host USERPROFILE/HOME/APPDATA/LOCALAPPDATA.
+# Struct default is false for legacy upgrade compatibility; true for fresh portable installs.
+restore_shell_host_home = true
+# Optional single-segment relative directory names to junction from the host profile
+# into portable home (denylists .gemini, AppData, .agy-desktop-host, Desktop, Documents, Downloads, .ssh).
+host_dir_links = []
 
 [modules]
 # Core desktop workflow modules (app, langpack, usage) default to true; set app = false
@@ -137,6 +144,38 @@ dismissed_version = ""
 # Network mode for official component downloads (strict HTTPS host allowlist).
 network_mode = "auto"
 proxy_url = ""
+
+[ui]
+# Persistent panel view preferences (saved via SaveUiPreferences without pending_restart).
+theme = "dark"
+protocol_filter = "all"
+remember_last_page = false
+last_page = ""
+lifecycle_expanded = false
+langpack_expanded = false
+usage_range = "7d"
+usage_account_id = ""
+usage_model = ""
+usage_workspace = ""
+usage_lifecycle_state = "all"
+usage_tag = ""
+usage_include_excluded = false
+usage_speed_mode = "e2e"
+overview_filters_open = false
+overview_expand_context = false
+overview_expand_cache = false
+overview_expand_models = false
+sessions_filters_open = false
+sessions_range = "all"
+sessions_detail_tab = "turns"
+timeline_event_filter = "all"
+collapsed_projects = []
+assign_cascade_subagents = true
+annotation_cascade_subagents = false
+context_chart_cap_tokens = 550000
+accounts_expand_snapshots = false
+accounts_expand_capsule = false
+accounts_expand_maintenance = false
 
 # The [gui] section is owned by the panel; backend edits preserve its contents and comments.
 [gui]

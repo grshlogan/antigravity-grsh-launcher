@@ -251,7 +251,7 @@ pub struct UsageLedger {
     pub auto_probe_status: Option<UsageAutoProbeStatus>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ProxyPorts {
     #[serde(default)]
     pub firefox_port: u16,
@@ -411,7 +411,7 @@ impl CliIntegrationInfo {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct CoreStatus {
     #[serde(default)]
     pub proxy_running: bool,
@@ -503,6 +503,14 @@ pub struct CoreStatus {
     pub hotspot_fallback_port: u16,
     #[serde(default)]
     pub hotspot_passphrase_configured: bool,
+    #[serde(default, rename = "link_speed_mbps")]
+    pub hotspot_link_speed_mbps: Option<u64>,
+    #[serde(default, rename = "active_band")]
+    pub hotspot_active_band: Option<String>,
+    #[serde(default, rename = "band_5ghz_supported")]
+    pub hotspot_band_5ghz_supported: Option<bool>,
+    #[serde(default, rename = "recent_11004_count")]
+    pub hotspot_recent_11004_count: Option<u32>,
     #[serde(default)]
     pub hotspot_error: Option<HotspotError>,
 
@@ -577,6 +585,10 @@ impl Default for CoreStatus {
             hotspot_fallback_enabled: true,
             hotspot_fallback_port: 17995,
             hotspot_passphrase_configured: false,
+            hotspot_link_speed_mbps: None,
+            hotspot_active_band: None,
+            hotspot_band_5ghz_supported: None,
+            hotspot_recent_11004_count: None,
             hotspot_error: None,
 
             settings_valid: None,
@@ -600,7 +612,7 @@ pub struct ControlReply {
     pub status: Option<CoreStatus>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionSnapshot {
     #[serde(default)]
@@ -611,7 +623,7 @@ pub struct ConnectionSnapshot {
     pub connections: Option<Vec<Connection>>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Connection {
     #[serde(default)]
@@ -626,7 +638,7 @@ pub struct Connection {
     pub chains: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct Metadata {
     #[serde(default)]
     pub network: String,

@@ -414,6 +414,16 @@ fn hotspot_generated_sidecars_have_explicit_no_host_route_takeover() {
         let v = sidecar_config(&settings, &options, "fake-secret");
         assert_eq!(v["tun"]["auto-route"], false);
         assert_eq!(v["tun"]["auto-detect-interface"], false);
+        assert_eq!(v["tun"]["mtu"], HOTSPOT_TUN_MTU);
+        assert_eq!(v["tun"]["inet4-address"], json!([HOTSPOT_TUN_CIDR]));
+        assert_eq!(v["dns"]["listen"], format!("{HOTSPOT_TUN_IP}:53"));
+        if mode == "proxy" {
+            assert_eq!(v["dns"]["enhanced-mode"], "fake-ip");
+            assert_eq!(v["dns"]["fake-ip-range"], HOTSPOT_FAKE_IP_RANGE);
+        } else {
+            assert_eq!(v["dns"]["enhanced-mode"], "redir-host");
+            assert!(v["dns"].get("fake-ip-range").is_none());
+        }
         assert_eq!(
             v["lan-allowed-ips"],
             json!(["127.0.0.1/8", "192.168.137.0/24"])
@@ -432,6 +442,47 @@ fn hotspot_generated_sidecars_have_explicit_no_host_route_takeover() {
             assert_eq!(v["proxies"][0]["server"], "127.0.0.1");
             assert!(v["proxies"][0].get("password").is_none());
         }
+    }
+}
+
+#[test]
+fn r05_f01_hotspot_tun_dns_ssot_and_fake_ip_pool_invariants() {
+    use std::net::Ipv4Addr;
+    let tun_ip: Ipv4Addr = HOTSPOT_TUN_IP.parse().unwrap();
+    let dns_peer: Ipv4Addr = HOTSPOT_TUN_DNS_PEER.parse().unwrap();
+    assert_eq!(tun_ip, crate::config::HOTSPOT_TUN_IPV4);
+    assert_eq!(dns_peer, crate::config::HOTSPOT_TUN_DNS_PEER_IPV4);
+    assert_eq!(HOTSPOT_TUN_CIDR, format!("{HOTSPOT_TUN_IP}/30"));
+    assert_eq!(HOTSPOT_FAKE_IP_RANGE, format!("{HOTSPOT_TUN_IP}/16"));
+
+    // Verify Mihomo v1.19.34 fakeip.New() pool starts strictly past the reserved /30 (198.18.0.0..=198.18.0.3).
+    let tun_u32 = u32::from(tun_ip);
+    let net_u32 = tun_u32 & !0b11_u32;
+    let bcast_u32 = net_u32 | 0b11_u32;
+    let fake_first_u32 = u32::from(crate::config::HOTSPOT_FAKE_IP_FIRST);
+    assert_eq!(fake_first_u32, net_u32 + 4);
+    assert!(u32::from(tun_ip) < fake_first_u32);
+    assert!(u32::from(dns_peer) < fake_first_u32);
+    assert!(bcast_u32 < fake_first_u32);
+
+    let root = tempfile::tempdir().unwrap();
+    let mut settings = Settings::default();
+    for bad in [
+        "198.18.0.1",
+        "198.18.0.2",
+        "198.18.0.1:53",
+        "udp://198.18.0.2:53",
+        "tcp://[::ffff:198.18.0.1]",
+        "tcp://[::ffff:198.18.0.2]",
+    ] {
+        settings.hotspot.normal_dns = bad.into();
+        let err = settings.validate(root.path()).expect_err(bad);
+        assert_eq!(err.code, "CONFIG_INVALID", "{bad:?}");
+        assert_eq!(err.field, "hotspot.normal_dns", "{bad:?}");
+    }
+    for ok in ["223.5.5.5", "1.1.1.1", "198.19.0.1", "198.19.0.2"] {
+        settings.hotspot.normal_dns = ok.into();
+        assert!(settings.validate(root.path()).is_ok(), "{ok:?}");
     }
 }
 
@@ -760,4 +811,181 @@ fn f04_legacy_v074_hotspot_sidecar_identity_is_recognized_and_stopped() {
     // Cleanup via stop_hotspot recognizes and clears the legacy identity.
     c.stop_hotspot().unwrap();
     assert!(!c.hotspot_path().unwrap().exists());
+}
+
+#[test]
+fn b08_cleanup_hotspot_removes_stale_identity_when_stop_fails_but_restore_and_stop_child_succeed() {
+    // 1. StopTetheringAsync() timeout during start rollback (HOTSPOT_TRANSITION_BUSY)
+    let transition_mock = Arc::new(Mock {
+        transition: true,
+        ..Mock {
+            admin: true,
+            fail: "",
+            missing: false,
+            transition: false,
+            state: Mutex::new(State::default()),
+        }
+    });
+    let (_dir1, mut c1) = context(transition_mock.clone());
+    assert_eq!(
+        c1.start_hotspot(None).unwrap_err().code,
+        "HOTSPOT_TRANSITION_BUSY"
+    );
+    assert!(!transition_mock.state.lock().unwrap().live);
+    assert!(
+        !c1.hotspot_path().unwrap().exists(),
+        "stale identity must be removed once restore and stop_child succeed"
+    );
+    assert_eq!(c1.hotspot_status()["hotspot_session_active"], false);
+
+    // 2. Explicit stop_hotspot when WinRT stop fails while restore and stop_child succeed
+    let (_dir2, mut c2) = context(Mock::new(""));
+    c2.start_hotspot(None).unwrap();
+    let stop_fail_mock = Mock::new("stop");
+    {
+        let mut s = stop_fail_mock.state.lock().unwrap();
+        s.live = true;
+        s.on = true;
+    }
+    c2.hotspot_system = stop_fail_mock.clone();
+    assert_eq!(c2.stop_hotspot().unwrap_err().code, "MOCK_FAILURE");
+    let st = stop_fail_mock.state.lock().unwrap();
+    assert!(!st.live);
+    assert!(st.calls.contains(&"restore"));
+    assert!(st.calls.contains(&"stop_child"));
+    drop(st);
+    assert!(
+        !c2.hotspot_path().unwrap().exists(),
+        "stale identity must not trap UI when sidecar and firewall cleanup succeeded"
+    );
+    assert_eq!(c2.hotspot_status()["hotspot_session_active"], false);
+}
+
+#[test]
+fn b08_start_hotspot_surfaces_5ghz_guidance_and_icssvc_stop_pending() {
+    struct GuidanceMock {
+        base: Arc<Mock>,
+        fail_icssvc_pending: bool,
+        reject_start: bool,
+    }
+    impl HotspotSystem for GuidanceMock {
+        fn is_admin(&self) -> bool {
+            self.base.is_admin()
+        }
+        fn spawn(&self, p: &Plan, commit: &dyn Fn(&Sidecar) -> Result<()>) -> Result<Sidecar> {
+            self.base.spawn(p, commit)
+        }
+        fn owns(&self, c: &Sidecar) -> bool {
+            self.base.owns(c)
+        }
+        fn stop_child(&self, c: &Sidecar) -> Result<()> {
+            self.base.stop_child(c)
+        }
+        fn prepare_adapter(&self, c: &Sidecar, t: Duration) -> Result<String> {
+            self.base.prepare_adapter(c, t)
+        }
+        fn has_profile(&self, guid: &str) -> Result<bool> {
+            self.base.has_profile(guid)
+        }
+        fn observe(&self, guid: &str) -> Result<Observation> {
+            self.base.observe(guid)
+        }
+        fn capture_environment(&self) -> Result<Environment> {
+            self.base.capture_environment()
+        }
+        fn apply_environment(&self, c: &Sidecar) -> Result<()> {
+            self.base.apply_environment(c)
+        }
+        fn restore_environment(&self, c: &Sidecar) -> Result<()> {
+            self.base.restore_environment(c)
+        }
+        fn configure(&self, c: &Sidecar) -> Result<()> {
+            self.base.configure(c)
+        }
+        fn start(&self, guid: &str, t: Duration) -> Result<()> {
+            if self.reject_start {
+                self.base.state.lock().unwrap().calls.push("start");
+                return Err(error("HOTSPOT_START", "Windows 拒绝启动热点。"));
+            }
+            self.base.start(guid, t)
+        }
+        fn stop(&self, guid: &str, t: Duration) -> Result<()> {
+            self.base.stop(guid, t)
+        }
+        fn gateway_status(&self, tun_device: &str) -> Result<(bool, String)> {
+            self.base.gateway_status(tun_device)
+        }
+        fn restart_icssvc(&self, t: Duration) -> Result<()> {
+            self.base.restart_icssvc(t)
+        }
+        fn check_icssvc_ready(&self) -> Result<()> {
+            if self.fail_icssvc_pending {
+                return Err(error(
+                    "HOTSPOT_ICSSVC_STOP_PENDING",
+                    "icssvc 卡在 SERVICE_STOP_PENDING；禁止强杀 svchost.exe。",
+                ));
+            }
+            Ok(())
+        }
+        fn diagnostics(
+            &self,
+            _source_guid: Option<&str>,
+            _tun_device: &str,
+            _is_on: bool,
+        ) -> HotspotDiagnostics {
+            HotspotDiagnostics {
+                link_speed_mbps: Some(866),
+                active_band: Some("5ghz".into()),
+                band_5ghz_supported: Some(true),
+                recent_11004_count: Some(2),
+            }
+        }
+    }
+
+    // 1. SERVICE_STOP_PENDING fails fast before spawning sidecar.
+    let base1 = Mock::new("");
+    let (_d1, mut c1) = context(base1.clone());
+    c1.hotspot_system = Arc::new(GuidanceMock {
+        base: base1.clone(),
+        fail_icssvc_pending: true,
+        reject_start: false,
+    });
+    let err1 = c1.start_hotspot(None).unwrap_err();
+    assert_eq!(err1.code, "HOTSPOT_ICSSVC_STOP_PENDING");
+    assert!(base1.state.lock().unwrap().calls.is_empty());
+
+    // 2. HOTSPOT_START under 5ghz enriches error with regional/driver fallback guidance.
+    let base2 = Mock::new("");
+    let (d2, mut c2) = context(base2.clone());
+    let mut s = c2.effective.clone();
+    s.hotspot.band = "5ghz".into();
+    fs::write(
+        d2.path().join("config.toml"),
+        toml::to_string_pretty(&s).unwrap(),
+    )
+    .unwrap();
+    c2.effective = s;
+    c2.hotspot_system = Arc::new(GuidanceMock {
+        base: base2.clone(),
+        fail_icssvc_pending: false,
+        reject_start: true,
+    });
+    let err2 = c2.start_hotspot(None).unwrap_err();
+    assert_eq!(err2.code, "HOTSPOT_START");
+    assert!(err2.message.contains("5 GHz"));
+    assert!(err2.message.contains("auto"));
+    assert!(err2.message.contains("2.4 GHz"));
+    assert!(!base2.state.lock().unwrap().live);
+    assert!(!c2.hotspot_path().unwrap().exists());
+
+    // 3. Additive diagnostics fields appear on hotspot_status() and GetHotspot.
+    let status = c2.hotspot_status();
+    assert_eq!(status["link_speed_mbps"], 866);
+    assert_eq!(status["active_band"], "5ghz");
+    assert_eq!(status["band_5ghz_supported"], true);
+    assert_eq!(status["recent_11004_count"], 2);
+    let (_, data) = super::super::dispatch(&mut c2, "GetHotspot", json!({})).unwrap();
+    let data = data.unwrap();
+    assert_eq!(data["link_speed_mbps"], 866);
+    assert_eq!(data["recent_11004_count"], 2);
 }

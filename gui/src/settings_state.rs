@@ -323,6 +323,8 @@ pub struct SettingsDraft {
     pub portable_preserve_dev_toolchains: bool,
     pub portable_inherit_git_config: bool,
     pub portable_cli_force_auth_code: bool,
+    pub portable_restore_shell_host_home: bool,
+    pub portable_host_dir_links: String,
     // 2c. update & bootstrap
     pub update_auto_check: bool,
     pub update_check_interval_hours: String,
@@ -408,6 +410,8 @@ impl SettingsDraft {
             portable_preserve_dev_toolchains: s.portable.preserve_dev_toolchains,
             portable_inherit_git_config: s.portable.inherit_git_config,
             portable_cli_force_auth_code: s.portable.cli_force_auth_code,
+            portable_restore_shell_host_home: s.portable.restore_shell_host_home,
+            portable_host_dir_links: json!(s.portable.host_dir_links).to_string(),
 
             update_auto_check: s.update.auto_check,
             update_check_interval_hours: s.update.check_interval_hours.to_string(),
@@ -482,6 +486,7 @@ impl SettingsDraft {
             "paths.state" => self.path_state = value,
             "paths.logs" => self.path_logs = value,
             "portable.home_dir" => self.portable_home_dir = value,
+            "portable.host_dir_links" => self.portable_host_dir_links = value,
             "update.check_interval_hours" => self.update_check_interval_hours = value,
             "update.proxy_url" => self.update_proxy_url = value,
             "update.dismissed_version" => self.update_dismissed_version = value,
@@ -533,6 +538,7 @@ impl SettingsDraft {
             "paths.state" => &self.path_state,
             "paths.logs" => &self.path_logs,
             "portable.home_dir" => &self.portable_home_dir,
+            "portable.host_dir_links" => &self.portable_host_dir_links,
             "update.check_interval_hours" => &self.update_check_interval_hours,
             "update.proxy_url" => &self.update_proxy_url,
             "update.dismissed_version" => &self.update_dismissed_version,
@@ -618,6 +624,7 @@ impl SettingsDraft {
         let old_pt_dev = self.portable_preserve_dev_toolchains;
         let old_pt_git = self.portable_inherit_git_config;
         let old_pt_auth = self.portable_cli_force_auth_code;
+        let old_pt_restore = self.portable_restore_shell_host_home;
         let old_upd_auto = self.update_auto_check;
         let old_upd_mode = self.update_network_mode.clone();
         let old_boot_mode = self.bootstrap_network_mode.clone();
@@ -683,6 +690,12 @@ impl SettingsDraft {
         if keep_pt_auth {
             self.portable_cli_force_auth_code = old_pt_auth;
         }
+        if keep_keys
+            .iter()
+            .any(|k| k == "portable.restore_shell_host_home")
+        {
+            self.portable_restore_shell_host_home = old_pt_restore;
+        }
         if keep_upd_auto {
             self.update_auto_check = old_upd_auto;
         }
@@ -691,6 +704,9 @@ impl SettingsDraft {
         }
         if keep_boot_mode {
             self.bootstrap_network_mode = old_boot_mode;
+        }
+        if keep_mod_app || keep_mod_ff {
+            self.reconcile_default_targets_for_modules();
         }
     }
 
@@ -1694,6 +1710,20 @@ pub fn save_value_preview(key: &str, value: &Value) -> String {
     }
 }
 
+fn parse_host_dir_links(raw: &str) -> Result<Vec<String>, String> {
+    let names = serde_json::from_str::<Vec<String>>(raw).map_err(|_| {
+        r#"请输入目录名的 JSON 数组，例如 [".dev-tools"]；用 [] 清空。"#.to_string()
+    })?;
+    ag_settings::portable_shell::validate_host_dir_links(&names).map_err(|error| error.message)?;
+    if names.iter().any(|name| {
+        let stem = name.split('.').next().unwrap_or_default().trim_end();
+        name.ends_with('.') || is_windows_reserved_device_name(stem)
+    }) {
+        return Err("不能使用末尾带点的名称或 Windows 保留设备名。".into());
+    }
+    Ok(names)
+}
+
 pub fn diff_draft(base: &SettingsDraft, draft: &SettingsDraft) -> Vec<PendingEdit> {
     let mut edits = Vec::new();
 
@@ -1996,6 +2026,11 @@ pub fn diff_draft(base: &SettingsDraft, draft: &SettingsDraft) -> Vec<PendingEdi
         ),
         ("modules.usage", base.module_usage, draft.module_usage),
         (
+            "portable.restore_shell_host_home",
+            base.portable_restore_shell_host_home,
+            draft.portable_restore_shell_host_home,
+        ),
+        (
             "portable.enabled",
             base.portable_enabled,
             draft.portable_enabled,
@@ -2030,6 +2065,16 @@ pub fn diff_draft(base: &SettingsDraft, draft: &SettingsDraft) -> Vec<PendingEdi
             edits.push(PendingEdit {
                 key: key.into(),
                 value: Ok(json!(d)),
+            });
+        }
+    }
+
+    if base.portable_host_dir_links != draft.portable_host_dir_links {
+        let value = parse_host_dir_links(&draft.portable_host_dir_links);
+        if value.is_err() || value != parse_host_dir_links(&base.portable_host_dir_links) {
+            edits.push(PendingEdit {
+                key: "portable.host_dir_links".into(),
+                value: value.map(|links| json!(links)),
             });
         }
     }
@@ -2830,5 +2875,39 @@ mod tests {
                 .iter()
                 .any(|e| { e.key == "lifecycle.default_targets" && e.value == Ok(json!([])) })
         );
+    }
+
+    #[test]
+    fn r04_n02_apply_fresh_baseline_reconciles_preserved_module_targets() {
+        let mut draft = SettingsDraft {
+            module_app: false,
+            module_firefox: false,
+            default_targets: TargetPreset::AppOnly,
+            ..Default::default()
+        };
+        let fresh = SettingsDraft {
+            module_app: true,
+            module_firefox: false,
+            default_targets: TargetPreset::AppOnly,
+            ..Default::default()
+        };
+        draft.apply_fresh_baseline(&fresh, &["modules.app".to_string()]);
+        assert!(!draft.module_app);
+        assert_eq!(draft.default_targets, TargetPreset::CoreOnly);
+
+        let mut draft_ff = SettingsDraft {
+            module_app: false,
+            module_firefox: true,
+            default_targets: TargetPreset::AppAndFirefox,
+            ..Default::default()
+        };
+        let fresh_ff = SettingsDraft {
+            module_app: true,
+            module_firefox: true,
+            default_targets: TargetPreset::AppAndFirefox,
+            ..Default::default()
+        };
+        draft_ff.apply_fresh_baseline(&fresh_ff, &["modules.app".to_string()]);
+        assert_eq!(draft_ff.default_targets, TargetPreset::FirefoxOnly);
     }
 }

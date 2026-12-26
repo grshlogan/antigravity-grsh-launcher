@@ -6,6 +6,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     fs,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
@@ -37,6 +38,116 @@ pub(super) struct Context {
     pub pending_restart: bool,
     pub warnings: Vec<Value>,
     pub hotspot_system: std::sync::Arc<dyn super::hotspot::HotspotSystem>,
+    initial_processes: Option<Vec<Process>>,
+}
+#[derive(Default)]
+struct ProcessScanScope {
+    dir_prefixes: Vec<String>,
+    exact_exes: Vec<PathBuf>,
+    exact_pids: Vec<u32>,
+}
+impl ProcessScanScope {
+    fn normalize_dir_prefix(dir: &Path) -> String {
+        let mut s = dir.to_string_lossy().replace('/', "\\").to_lowercase();
+        if !s.ends_with('\\') {
+            s.push('\\');
+        }
+        s
+    }
+    fn add_dir(&mut self, dir: &Path) {
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        let prefix = Self::normalize_dir_prefix(dir);
+        if !self.dir_prefixes.contains(&prefix) {
+            self.dir_prefixes.push(prefix);
+        }
+    }
+    fn add_exe(&mut self, exe: &Path) {
+        if exe.as_os_str().is_empty() {
+            return;
+        }
+        if !self.exact_exes.iter().any(|p| win32::same_path(p, exe)) {
+            self.exact_exes.push(exe.to_path_buf());
+        }
+    }
+    fn add_pid(&mut self, pid: u32) {
+        if pid > 0 && !self.exact_pids.contains(&pid) {
+            self.exact_pids.push(pid);
+        }
+    }
+    fn add_settings_paths(&mut self, settings: &Settings) {
+        for p in [
+            &settings.paths.mihomo,
+            &settings.paths.firefox,
+            &settings.paths.app,
+            &settings.paths.node,
+            &settings.paths.cli,
+        ] {
+            self.add_exe(Path::new(p));
+        }
+        if let Some(app_dir) = Path::new(&settings.paths.app).parent() {
+            self.add_dir(app_dir);
+        }
+    }
+    fn matches(&self, pid: u32, exe: &Path) -> bool {
+        if self.exact_pids.contains(&pid) {
+            return true;
+        }
+        if self.exact_exes.iter().any(|p| win32::same_path(p, exe)) {
+            return true;
+        }
+        if !self.dir_prefixes.is_empty() {
+            let norm = exe.to_string_lossy().replace('/', "\\").to_lowercase();
+            if self
+                .dir_prefixes
+                .iter()
+                .any(|prefix| norm.starts_with(prefix))
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+fn build_scan_scope(
+    root: &Path,
+    settings: &[&Settings],
+    hotspot: Option<&super::hotspot::Sidecar>,
+) -> ProcessScanScope {
+    let mut scope = ProcessScanScope::default();
+    scope.add_dir(root);
+    for s in settings {
+        scope.add_settings_paths(s);
+        let state_dir = owned_path(root, &s.paths.state).ok();
+        if let Some(ref dir) = state_dir {
+            for kind in [Kind::Core, Kind::Firefox, Kind::App, Kind::Langpack] {
+                if let Some(id) = io::read_json(&dir.join(format!("{}.identity.json", kind.stem())))
+                {
+                    if let Some(pid) = pid_value(&id["pid"]) {
+                        scope.add_pid(pid);
+                    }
+                    if let Some(exe) = id["exe"].as_str() {
+                        scope.add_exe(Path::new(exe));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(child) = hotspot {
+        scope.add_pid(child.pid);
+        scope.add_exe(&child.exe);
+    }
+    if let Ok(history) = owned_path(root, ".local/firefox-profiles.json")
+        && let Some(Value::Array(rows)) = io::read_json(&history)
+    {
+        for row in rows {
+            if let Some(exe) = row["exe"].as_str() {
+                scope.add_exe(Path::new(exe));
+            }
+        }
+    }
+    scope
 }
 pub(crate) fn argument<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     let mut found = None;
@@ -79,9 +190,26 @@ fn ticks(value: &Value) -> Option<u64> {
     value.as_u64().or_else(|| value.as_str()?.parse().ok())
 }
 impl Context {
+    pub(super) fn project_processes(&self) -> Result<Vec<Process>> {
+        let mut settings_list = vec![&self.effective];
+        if let Some(ref req) = self.requested {
+            settings_list.push(&req.settings);
+        }
+        let hotspot = super::hotspot::read_hotspot_record(&self.root, &self.effective.paths.state)
+            .ok()
+            .flatten();
+        let scope = build_scan_scope(&self.root, &settings_list, hotspot.as_ref());
+        win32::processes_matching(|pid, exe| scope.matches(pid, exe))
+    }
+    pub(super) fn readonly_processes(&self) -> Result<Cow<'_, [Process]>> {
+        if let Some(ref processes) = self.initial_processes {
+            Ok(Cow::Borrowed(processes.as_slice()))
+        } else {
+            Ok(Cow::Owned(self.project_processes()?))
+        }
+    }
     pub(super) fn running_core_socks_proxy(&self) -> Option<String> {
-        let processes = win32::processes().ok()?;
-        let core = self.recorded(Kind::Core, &processes)?;
+        let core = self.recorded_by_pid(Kind::Core)?;
         let listeners = win32::listeners().ok()?;
         if owned_listener(&listeners, self.effective.proxy.firefox_port, core.pid) {
             Some(format!(
@@ -93,7 +221,7 @@ impl Context {
         }
     }
     pub(super) fn active_component_processes(&self) -> crate::bootstrap::ActiveProcesses {
-        let Ok(processes) = win32::processes() else {
+        let Ok(processes) = self.project_processes() else {
             return crate::bootstrap::ActiveProcesses::default();
         };
         let core_running = self.recorded(Kind::Core, &processes).is_some()
@@ -137,32 +265,52 @@ impl Context {
         let requested = load(&root);
         let snapshot = crate::store::load_runtime_snapshot(&root)?
             .or_else(|| requested.as_ref().ok().cloned());
-        let processes = win32::processes()?;
-        let hotspot_state_dir = snapshot
-            .as_ref()
-            .map(|s| s.settings.paths.state.as_str())
-            .unwrap_or("data/state");
-        let hotspot = super::hotspot::read_hotspot_record(&root, hotspot_state_dir)
-            .ok()
-            .flatten();
-        let active = snapshot.as_ref().is_some_and(|old| {
-            processes.iter().any(|p| {
-                if hotspot
-                    .as_ref()
-                    .is_some_and(|child| super::hotspot::matches_process(child, p))
-                {
-                    return false;
+        let need_active_check = snapshot.is_some()
+            && match (&requested, &snapshot) {
+                (Ok(req), Some(snap)) => {
+                    req.settings != snap.settings || req.revision != snap.revision
                 }
-                [
-                    &old.settings.paths.mihomo,
-                    &old.settings.paths.firefox,
-                    &old.settings.paths.app,
-                    &old.settings.paths.node,
-                ]
-                .iter()
-                .any(|path| win32::same_path(&p.exe, Path::new(path)))
-            })
-        });
+                _ => false,
+            };
+        let (active, initial_processes) = if need_active_check {
+            let hotspot_state_dir = snapshot
+                .as_ref()
+                .map(|s| s.settings.paths.state.as_str())
+                .unwrap_or("data/state");
+            let hotspot = super::hotspot::read_hotspot_record(&root, hotspot_state_dir)
+                .ok()
+                .flatten();
+            let mut settings_list = Vec::new();
+            if let Some(ref old) = snapshot {
+                settings_list.push(&old.settings);
+            }
+            if let Ok(ref req) = requested {
+                settings_list.push(&req.settings);
+            }
+            let scope = build_scan_scope(&root, &settings_list, hotspot.as_ref());
+            let processes = win32::processes_matching(|pid, exe| scope.matches(pid, exe))?;
+            let active = snapshot.as_ref().is_some_and(|old| {
+                processes.iter().any(|p| {
+                    if hotspot
+                        .as_ref()
+                        .is_some_and(|child| super::hotspot::matches_process(child, p))
+                    {
+                        return false;
+                    }
+                    [
+                        &old.settings.paths.mihomo,
+                        &old.settings.paths.firefox,
+                        &old.settings.paths.app,
+                        &old.settings.paths.node,
+                    ]
+                    .iter()
+                    .any(|path| win32::same_path(&p.exe, Path::new(path)))
+                })
+            });
+            (active, Some(processes))
+        } else {
+            (false, None)
+        };
         let pending = active
             && requested
                 .as_ref()
@@ -196,6 +344,9 @@ impl Context {
         if active && let Ok(new) = &requested {
             effective.modules = new.settings.modules.clone();
             effective.portable.cli_force_auth_code = new.settings.portable.cli_force_auth_code;
+            effective.portable.restore_shell_host_home =
+                new.settings.portable.restore_shell_host_home;
+            effective.portable.host_dir_links = new.settings.portable.host_dir_links.clone();
             effective.monitor = new.settings.monitor.clone();
             effective.lifecycle = new.settings.lifecycle.clone();
             effective.integrity = new.settings.integrity.clone();
@@ -207,6 +358,7 @@ impl Context {
             effective.usage = new.settings.usage.clone();
             effective.update = new.settings.update.clone();
             effective.bootstrap = new.settings.bootstrap.clone();
+            effective.ui = new.settings.ui.clone();
         }
         let settings_error = requested.as_ref().err().cloned();
         Ok(Self {
@@ -218,6 +370,7 @@ impl Context {
             pending_restart: pending,
             warnings: Vec::new(),
             hotspot_system: std::sync::Arc::new(crate::win32_hotspot::NativeHotspot),
+            initial_processes,
         })
     }
     pub fn assert_settings(&self, allow_pending: bool) -> Result<()> {
@@ -256,7 +409,7 @@ impl Context {
             .portable_home_dir()?
             .map(|home| home.join("AppData").join("Roaming").join("Antigravity")))
     }
-    pub(crate) fn ensure_portable_dirs(&self) -> Result<Option<PathBuf>> {
+    pub(crate) fn ensure_portable_dirs(&mut self) -> Result<Option<PathBuf>> {
         let Some(home) = self.portable_home_dir()? else {
             return Ok(None);
         };
@@ -282,72 +435,51 @@ impl Context {
             })?;
             crate::profile::reject_reparse(&self.root, &dir)?;
         }
+        match crate::portable_shell::sync_shell_host_home_profiles(
+            Some(&self.root),
+            &home,
+            self.effective.portable.restore_shell_host_home,
+        ) {
+            Ok(warns) => {
+                for w in warns {
+                    self.warnings.push(json!({
+                        "code": "PORTABLE_SHELL_SYNC_WARN",
+                        "message": w,
+                    }));
+                }
+            }
+            Err(err) => {
+                self.warn_on_error("PORTABLE_SHELL_SYNC_FAILED", Err(err));
+            }
+        }
+        match crate::portable_shell::sync_host_dir_links(
+            Some(&self.root),
+            &home,
+            &self.effective.portable.host_dir_links,
+            None,
+        ) {
+            Ok(warns) => {
+                for w in warns {
+                    self.warnings.push(json!({
+                        "code": "PORTABLE_LINK_SKIPPED",
+                        "message": w,
+                    }));
+                }
+            }
+            Err(err) => {
+                self.warn_on_error("PORTABLE_LINK_SYNC_FAILED", Err(err));
+            }
+        }
         Ok(Some(home))
     }
     pub(crate) fn portable_env_vars(&self) -> Result<Vec<(String, String)>> {
         let Some(home) = self.portable_home_dir()? else {
             return Ok(Vec::new());
         };
-        let home_str = home.to_string_lossy().into_owned();
-        let appdata = home
-            .join("AppData")
-            .join("Roaming")
-            .to_string_lossy()
-            .into_owned();
-        let localappdata = home
-            .join("AppData")
-            .join("Local")
-            .to_string_lossy()
-            .into_owned();
-        let desktop_host_dir = home
-            .join(".agy-desktop-host")
-            .to_string_lossy()
-            .into_owned();
-        let mut vars = vec![
-            ("USERPROFILE".into(), home_str.clone()),
-            ("HOME".into(), home_str),
-            ("APPDATA".into(), appdata),
-            ("LOCALAPPDATA".into(), localappdata),
-            ("AGY_DESKTOP_HOST_DIR".into(), desktop_host_dir),
-        ];
-        if self.effective.portable.force_file_token_storage {
-            vars.push(("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "true".into()));
-        }
-        let host_profile = std::env::var_os("USERPROFILE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-        if self.effective.portable.preserve_dev_toolchains {
-            if let Some(cargo) = std::env::var_os("CARGO_HOME").filter(|v| !v.is_empty()) {
-                vars.push(("CARGO_HOME".into(), cargo.to_string_lossy().into_owned()));
-            } else if let Some(ref hp) = host_profile {
-                vars.push((
-                    "CARGO_HOME".into(),
-                    hp.join(".cargo").to_string_lossy().into_owned(),
-                ));
-            }
-            if let Some(rustup) = std::env::var_os("RUSTUP_HOME").filter(|v| !v.is_empty()) {
-                vars.push(("RUSTUP_HOME".into(), rustup.to_string_lossy().into_owned()));
-            } else if let Some(ref hp) = host_profile {
-                vars.push((
-                    "RUSTUP_HOME".into(),
-                    hp.join(".rustup").to_string_lossy().into_owned(),
-                ));
-            }
-        }
-        if self.effective.portable.inherit_git_config {
-            if let Some(cfg) = std::env::var_os("GIT_CONFIG_GLOBAL").filter(|v| !v.is_empty()) {
-                vars.push((
-                    "GIT_CONFIG_GLOBAL".into(),
-                    cfg.to_string_lossy().into_owned(),
-                ));
-            } else if let Some(ref hp) = host_profile {
-                vars.push((
-                    "GIT_CONFIG_GLOBAL".into(),
-                    hp.join(".gitconfig").to_string_lossy().into_owned(),
-                ));
-            }
-        }
-        Ok(vars)
+        Ok(crate::portable_shell::build_portable_env_vars(
+            &home,
+            &self.effective,
+        ))
     }
     pub fn local(&self, name: &str) -> Result<PathBuf> {
         owned_path(&self.root, &format!(".local/{name}"))
@@ -372,19 +504,9 @@ impl Context {
     pub fn host(&self) -> Result<PathBuf> {
         owned_path(&self.root, "script/langpack-host.mjs")
     }
-    pub fn recorded(&self, kind: Kind, processes: &[Process]) -> Option<Process> {
-        let id = self.identity(kind)?;
-        let pid: u32 = fs::read_to_string(self.pid_path(kind).ok()?)
-            .ok()?
-            .trim()
-            .parse()
-            .ok()?;
-        if pid_value(&id["pid"])? != pid {
-            return None;
-        }
-        let process = processes.iter().find(|p| p.pid == pid)?;
+    fn validate_recorded(&self, kind: Kind, id: &Value, process: Process) -> Option<Process> {
         if !win32::same_path(&process.exe, Path::new(self.executable(kind)))
-            || !creation_matches(&id, process.creation_ticks)
+            || !creation_matches(id, process.creation_ticks)
         {
             return None;
         }
@@ -433,7 +555,33 @@ impl Context {
                 }
             }
         }
-        Some(process.clone())
+        Some(process)
+    }
+    pub fn recorded_by_pid(&self, kind: Kind) -> Option<Process> {
+        let id = self.identity(kind)?;
+        let pid: u32 = fs::read_to_string(self.pid_path(kind).ok()?)
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
+        if pid_value(&id["pid"])? != pid {
+            return None;
+        }
+        let process = win32::process(pid)?;
+        self.validate_recorded(kind, &id, process)
+    }
+    pub fn recorded(&self, kind: Kind, processes: &[Process]) -> Option<Process> {
+        let id = self.identity(kind)?;
+        let pid: u32 = fs::read_to_string(self.pid_path(kind).ok()?)
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
+        if pid_value(&id["pid"])? != pid {
+            return None;
+        }
+        let process = processes.iter().find(|p| p.pid == pid)?.clone();
+        self.validate_recorded(kind, &id, process)
     }
     pub fn write_identity(&self, kind: Kind, process: &Process, mut extra: Value) -> Result<()> {
         extra["schema_version"] = json!(2);
@@ -518,7 +666,7 @@ impl Context {
             .collect()
     }
     pub fn assert_no_firefox(&self) -> Result<()> {
-        if !self.all_firefox(&win32::processes()?).is_empty() {
+        if !self.all_firefox(&self.project_processes()?).is_empty() {
             return Err(ConfigError::new(
                 "PROFILE_IN_USE",
                 "firefox",
@@ -555,9 +703,13 @@ impl Context {
             json!({"id":route.id,"name":profile.name,"first_hop":route.first_hop,"second_hop":route.second_hop,"label":route.label,"config_path":checked.source_path,"sha256":checked.source_sha256,"proxy_name":route.proxy_name,"target_group":checked.target_group,"expected_now":expected,"expected_exit":route.expected_exit}),
         )
     }
-    pub fn controller(&self, process: &Process, port: u16) -> Result<Value> {
-        let rows = win32::listeners()?;
-        if !owned_listener(&rows, port, process.pid) {
+    pub fn controller_with_listeners(
+        &self,
+        process: &Process,
+        port: u16,
+        rows: &[Listener],
+    ) -> Result<Value> {
+        if !owned_listener(rows, port, process.pid) {
             return Err(ConfigError::new(
                 "CORE_API",
                 "controller",
@@ -583,7 +735,16 @@ impl Context {
             self.effective.monitor.request_timeout_ms,
         )
     }
-    pub fn active_route(&self, process: Option<&Process>) -> Option<Value> {
+    pub fn controller(&self, process: &Process, port: u16) -> Result<Value> {
+        let rows = win32::listeners()?;
+        self.controller_with_listeners(process, port, &rows)
+    }
+    fn active_route_with_cache(
+        &self,
+        process: Option<&Process>,
+        rows: &[Listener],
+        controller_cache: &mut Option<(u16, Result<Value>)>,
+    ) -> Option<Value> {
         let process = process?;
         let identity = self.identity(Kind::Core)?;
         let path = identity["config_path"].as_str()?;
@@ -616,10 +777,23 @@ impl Context {
             .as_u64()
             .and_then(|n| u16::try_from(n).ok())
             .unwrap_or(self.effective.proxy.controller_port);
-        if !Self::controller_matches(&self.controller(process, port).ok()?, &route) {
+        let value = match controller_cache {
+            Some((cached_port, res)) if *cached_port == port => res.as_ref().ok()?,
+            slot => {
+                let res = self.controller_with_listeners(process, port, rows);
+                *slot = Some((port, res));
+                slot.as_ref()?.1.as_ref().ok()?
+            }
+        };
+        if !Self::controller_matches(value, &route) {
             return None;
         }
         Some(route)
+    }
+    pub fn active_route(&self, process: Option<&Process>) -> Option<Value> {
+        let rows = win32::listeners().ok()?;
+        let mut cache = None;
+        self.active_route_with_cache(process, &rows, &mut cache)
     }
     pub fn controller_matches(value: &Value, route: &Value) -> bool {
         let group = route["target_group"].as_str().unwrap_or("PROXY");
@@ -664,14 +838,17 @@ impl Context {
         }).collect::<Vec<_>>())
     }
     pub fn status(&self) -> Result<Value> {
-        let processes = win32::processes()?;
+        let processes = self.readonly_processes()?;
+        self.status_with_processes(&processes)
+    }
+    pub fn status_with_processes(&self, processes: &[Process]) -> Result<Value> {
         let rows = win32::listeners()?;
-        let core = self.recorded(Kind::Core, &processes);
-        let firefox = self.recorded(Kind::Firefox, &processes);
-        let app = self.recorded(Kind::App, &processes);
-        let langpack = self.recorded(Kind::Langpack, &processes);
-        let firefox_all = self.all_firefox(&processes);
-        let app_all = self.all_app(&processes);
+        let core = self.recorded(Kind::Core, processes);
+        let firefox = self.recorded(Kind::Firefox, processes);
+        let app = self.recorded(Kind::App, processes);
+        let langpack = self.recorded(Kind::Langpack, processes);
+        let firefox_all = self.all_firefox(processes);
+        let app_all = self.all_app(processes);
         let ports = &self.effective.proxy;
         let saved = self.saved_route().and_then(|route| {
             if self.settings_error.is_none() && !self.pending_restart {
@@ -681,7 +858,14 @@ impl Context {
         });
         let route_error = saved.as_ref().err();
         let saved = saved.as_ref().ok();
-        let active = self.active_route(core.as_ref());
+        let mut controller_cache: Option<(u16, Result<Value>)> = None;
+        let active = self.active_route_with_cache(core.as_ref(), &rows, &mut controller_cache);
+        let api_ready = core.as_ref().is_some_and(|p| match &controller_cache {
+            Some((cached_port, res)) if *cached_port == ports.controller_port => res.is_ok(),
+            _ => self
+                .controller_with_listeners(p, ports.controller_port, &rows)
+                .is_ok(),
+        });
         let empty = |value: Option<&Value>, key: &str| {
             value
                 .and_then(|v| v[key].as_str())
@@ -703,14 +887,14 @@ impl Context {
                 .then(|| h["attached_targets"].as_u64().unwrap_or(0))
             })
             .unwrap_or(0);
-        let profiles = self.profile_list(&processes);
+        let profiles = self.profile_list(processes);
         let issues: Vec<_> = profiles.as_array().into_iter().flatten().filter(|p| p["issue_code"] != "").map(|p| json!({"id":p["id"],"name":p["name"],"path":p["path"],"code":p["issue_code"],"message":p["issue_message"],"selected":p["selected"]})).collect();
         let selected_valid = profiles.as_array().is_some_and(|p| {
             p.iter()
                 .any(|p| p["selected"] == true && p["issue_code"] == "")
         });
         let pid = |process: Option<&Process>| process.map(|p| p.pid).unwrap_or(0);
-        let proxy_profiles = self.proxy_profiles();
+        let proxy_profiles = self.proxy_profiles_with_active(active.as_ref());
         let hotspot = self.hotspot_status();
         let core_pid = pid(core.as_ref());
         let hotspot_pid = self.hotspot_owned_pid();
@@ -718,7 +902,7 @@ impl Context {
             "proxy_running":core.is_some(),"firefox_running":!firefox_all.is_empty(),"unrecorded_firefox":firefox_all.iter().any(|p| firefox.as_ref().is_none_or(|f| f.pid!=p.pid && argument(&p.args,"-profile").is_some())),
             "proxy_pid":core_pid,"firefox_pid":pid(firefox.as_ref()),
             "listeners_ready":core.is_some() && owned_listener(&rows,ports.firefox_port,core_pid) && owned_listener(&rows,ports.app_port,core_pid),
-            "api_ready":core.as_ref().is_some_and(|p| self.controller(p,ports.controller_port).is_ok()),
+            "api_ready":api_ready,
             "ports_occupied":core.is_none() && rows.iter().any(|row| [ports.firefox_port,ports.app_port,ports.controller_port].contains(&row.port)),
             "unrecorded_proxy":processes.iter().any(|p| win32::same_path(&p.exe,Path::new(&self.effective.paths.mihomo)) && p.pid!=core_pid && Some(p.pid)!=hotspot_pid),
             "app_running":!app_all.is_empty(),"unrecorded_app":app.is_none() && !app_all.is_empty(),"app_pid":pid(app.as_ref()),

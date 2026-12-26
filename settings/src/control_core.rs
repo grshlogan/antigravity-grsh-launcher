@@ -130,7 +130,7 @@ impl Context {
         Ok(())
     }
     pub(super) fn assert_core_idle(&self) -> Result<()> {
-        let processes = win32::processes()?;
+        let processes = self.project_processes()?;
         if processes.iter().any(|p| {
             win32::same_path(&p.exe, Path::new(&self.effective.paths.mihomo))
                 && self.hotspot_owned_pid() != Some(p.pid)
@@ -288,7 +288,7 @@ impl Context {
         self.assert_settings(false)?;
         let route = self.saved_route()?;
         let descriptor = self.descriptor(&route)?;
-        let processes = win32::processes()?;
+        let processes = self.project_processes()?;
         if let Some(core) = self.recorded(Kind::Core, &processes) {
             if self
                 .active_route(Some(&core))
@@ -316,7 +316,7 @@ impl Context {
                 "代理热点依赖主核心，请先停止热点。",
             ));
         }
-        let processes = win32::processes()?;
+        let processes = self.project_processes()?;
         if !self.all_firefox(&processes).is_empty() {
             return Err(ConfigError::new(
                 "FIREFOX_RUNNING",

@@ -14,7 +14,7 @@ use gpui_kit::{
     MouseButton, ParentElement as _, PathBuilder, Pixels, Role, ScrollDelta, SharedString,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, canvas,
     component::{
-        ActiveTheme as _,
+        ActiveTheme as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         h_flex, v_flex,
     },
@@ -59,7 +59,6 @@ pub(crate) struct CacheHitBucket {
     pub cache_bust: bool,
     pub bust_count: usize,
     pub compacted: bool,
-    pub account_id: String,
 }
 
 /// Partitions `slice` into at most `max_bars` buckets, preserving `min_rate`, `max_rate`,
@@ -92,7 +91,6 @@ pub(crate) fn bucket_cache_hit_min(
                     cache_bust: pt.cache_bust,
                     bust_count: usize::from(pt.cache_bust),
                     compacted: pt.compacted,
-                    account_id: pt.account_id.clone(),
                 }
             })
             .collect();
@@ -131,28 +129,31 @@ pub(crate) fn bucket_cache_hit_min(
             cache_bust,
             bust_count,
             compacted,
-            account_id: group[group.len() - 1].account_id.clone(),
         });
     }
     out
 }
 
-/// Computes a P95-based soft-cap ceiling so rare extreme TTFT outliers do not flatten normal curves.
+/// Computes a P95-based soft-cap ceiling in O(N) average time using `select_nth_unstable_by`
+/// so rare extreme TTFT outliers do not flatten normal curves.
 /// Returns `(scale_max, raw_max, is_clipped)`.
 pub(crate) fn compute_soft_cap_max(values: &[Option<f64>], floor: f64) -> (f64, f64, bool) {
-    let mut samples: Vec<f64> = values
-        .iter()
-        .filter_map(|v| *v)
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .collect();
+    let mut samples: Vec<f64> = Vec::new();
+    let mut raw_max = 0.0_f64;
+    for raw in values.iter().filter_map(|v| *v) {
+        if raw.is_finite() && raw > 0.0 {
+            if raw > raw_max {
+                raw_max = raw;
+            }
+            samples.push(raw);
+        }
+    }
     if samples.is_empty() {
         return (floor, floor, false);
     }
-    samples.sort_by(|a, b| a.total_cmp(b));
-    let raw_max = *samples.last().unwrap_or(&floor);
     if samples.len() >= 10 {
-        let p95_idx = ((samples.len() - 1) as f64 * 0.95).round() as usize;
-        let p95 = samples[p95_idx.min(samples.len() - 1)];
+        let p95_idx = (((samples.len() - 1) as f64 * 0.95).round() as usize).min(samples.len() - 1);
+        let (_, &mut p95, _) = samples.select_nth_unstable_by(p95_idx, |a, b| a.total_cmp(b));
         if raw_max > p95 * 1.4 {
             let cap = (p95 * 1.2).max(floor);
             if raw_max > cap {
@@ -213,6 +214,153 @@ pub(crate) fn decimate_polyline_minmax(
     out
 }
 
+/// Per-pixel Min-Max decimation that also records real breakpoints.
+///
+/// Emits `(index, value, gap)` where `gap == true` marks the first vertex of a run, i.e. there is
+/// a `None`/non-finite/negative sample earlier in the source that breaks it. The first vertex of
+/// the whole series never carries `gap`.
+///
+/// `None`/invalid samples start a new run both across buckets and *inside* a bucket: each bucket
+/// is split into its maximal valid runs and each run gets its own in-order min/max. A run of one
+/// sample contributes that single vertex; a flat multi-sample run still emits distinct min/max
+/// indices (a genuinely single sample emits one vertex). Output stays `O(cols + runs)` and
+/// `<= 2 * cols` for contiguous data.
+pub(crate) fn decimate_polyline_minmax_with_gaps(
+    values: &[Option<f64>],
+    max_columns: usize,
+) -> Vec<(usize, f64, bool)> {
+    let n = values.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let cols = max_columns.max(1);
+    if n <= cols {
+        // Small series are emitted verbatim; a real `None`/invalid sample still starts a new run
+        // so the painter never bridges a genuine breakpoint.
+        let mut out: Vec<(usize, f64, bool)> = Vec::with_capacity(n);
+        let mut broke = false;
+        for (i, raw) in values.iter().enumerate() {
+            if let Some(v) = raw.filter(|v| v.is_finite() && *v >= 0.0) {
+                out.push((i, v, broke));
+                broke = false;
+            } else {
+                broke = true;
+            }
+        }
+        return out;
+    }
+    let mut out: Vec<(usize, f64, bool)> = Vec::with_capacity(cols * 2);
+    // True once an invalid sample has been seen since the last emitted vertex, i.e. the next run
+    // starts a new sub-path. The very first vertex of the series never carries a gap.
+    let mut need_gap = false;
+    for col in 0..cols {
+        let lo = col * n / cols;
+        let hi = ((col + 1) * n / cols).max(lo + 1).min(n);
+        let mut i = lo;
+        while i < hi {
+            let Some(v) = values[i].filter(|v| v.is_finite() && *v >= 0.0) else {
+                // An invalid sample closes the run; the next valid sample starts a new one.
+                need_gap = true;
+                i += 1;
+                continue;
+            };
+            // Collect this contiguous valid run [run_lo, run_hi) and its in-order min/max.
+            let run_lo = i;
+            let mut run_hi = i;
+            let mut min_pt: (usize, f64) = (i, v);
+            let mut max_pt: (usize, f64) = (i, v);
+            while run_hi < hi {
+                match values[run_hi].filter(|v| v.is_finite() && *v >= 0.0) {
+                    Some(rv) => {
+                        if rv < min_pt.1 {
+                            min_pt = (run_hi, rv);
+                        }
+                        if rv > max_pt.1 {
+                            max_pt = (run_hi, rv);
+                        }
+                        run_hi += 1;
+                    }
+                    None => break,
+                }
+            }
+            let starts_new_run = need_gap;
+            // Emit the run's min and max in source order, with the gap flag only on the first
+            // emitted vertex of the run. A flat run (all values equal, so min == max index) with
+            // more than one sample is still a multi-point run: emit its first and last vertex so
+            // it stays a line instead of collapsing into an isolated single-point Dot.
+            if min_pt.0 == max_pt.0 {
+                if run_hi - run_lo >= 2 {
+                    out.push((run_lo, v, starts_new_run));
+                    out.push((run_hi - 1, v, false));
+                } else {
+                    out.push((min_pt.0, min_pt.1, starts_new_run));
+                }
+            } else if min_pt.0 < max_pt.0 {
+                out.push((min_pt.0, min_pt.1, starts_new_run));
+                out.push((max_pt.0, max_pt.1, false));
+            } else {
+                out.push((max_pt.0, max_pt.1, starts_new_run));
+                out.push((min_pt.0, min_pt.1, false));
+            }
+            need_gap = false;
+            i = run_hi;
+        }
+    }
+    out
+}
+
+/// One rendered polyline primitive produced by [`decimated_polyline_geometry`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum DecimatedPolylineOp {
+    /// Start a new sub-path at the given vertex.
+    Move(usize, f64),
+    /// Extend the current sub-path to the given vertex.
+    Line(usize, f64),
+    /// Paint an isolated single-vertex run as a 4px dot.
+    Dot(usize, f64),
+}
+
+/// Pure geometry for [`paint_decimated_polyline`]: turns downsampled vertices plus an explicit
+/// `gap` flag per vertex into `Move`/`Line`/`Dot` operations without depending on `Window`.
+///
+/// A vertex with `gap == true` always starts a fresh sub-path (a real `None` breakpoint from the
+/// source series). A vertex with `gap == false` continues the current sub-path even when its
+/// index jumps by more than 1, because min/max downsampling of one contiguous run emits sparse
+/// source indices that must still be connected. Every run holding a single vertex is emitted as
+/// a `Dot` so isolated points are never dropped, independent of source length.
+pub(crate) fn decimated_polyline_geometry(
+    pts: &[(usize, f64, bool)],
+    total_len: usize,
+) -> Vec<DecimatedPolylineOp> {
+    if total_len == 0 || pts.is_empty() {
+        return Vec::new();
+    }
+    let mut ops: Vec<DecimatedPolylineOp> = Vec::with_capacity(pts.len());
+    let mut run: Vec<(usize, f64)> = Vec::new();
+    fn flush(ops: &mut Vec<DecimatedPolylineOp>, run: &mut Vec<(usize, f64)>) {
+        if run.is_empty() {
+            return;
+        }
+        if run.len() == 1 {
+            ops.push(DecimatedPolylineOp::Dot(run[0].0, run[0].1));
+        } else {
+            ops.push(DecimatedPolylineOp::Move(run[0].0, run[0].1));
+            for &(i, v) in run.iter().skip(1) {
+                ops.push(DecimatedPolylineOp::Line(i, v));
+            }
+        }
+        run.clear();
+    }
+    for &(i, v, gap) in pts {
+        if gap {
+            flush(&mut ops, &mut run);
+        }
+        run.push((i, v));
+    }
+    flush(&mut ops, &mut run);
+    ops
+}
+
 /// Formats epoch milliseconds as `YYYY-MM-DD HH:mm:ss` (UTC) without external crates.
 pub(crate) fn format_utc_timestamp(ts_ms: i64) -> String {
     if ts_ms <= 0 {
@@ -266,33 +414,33 @@ pub(crate) fn format_step_hover_readout(
     )
 }
 
-fn norm_curve_account_id(raw: &str) -> String {
+fn norm_curve_account_id(raw: &str) -> &str {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unattributed") {
-        "unattributed".to_string()
+        "unattributed"
     } else {
-        trimmed.to_string()
+        trimmed
     }
 }
 
 fn collect_ordered_curve_accounts(
     step_series: &[StepSeriesPoint],
     segments: &[AccountSegment],
-) -> Vec<String> {
+) -> Arc<[String]> {
     let mut ordered: Vec<String> = Vec::new();
     for seg in segments {
         let aid = norm_curve_account_id(&seg.account_id);
-        if !ordered.iter().any(|existing| existing == &aid) {
-            ordered.push(aid);
+        if !ordered.iter().any(|existing| existing.as_str() == aid) {
+            ordered.push(aid.to_string());
         }
     }
     for pt in step_series {
         let aid = norm_curve_account_id(&pt.account_id);
-        if !ordered.iter().any(|existing| existing == &aid) {
-            ordered.push(aid);
+        if !ordered.iter().any(|existing| existing.as_str() == aid) {
+            ordered.push(aid.to_string());
         }
     }
-    ordered
+    Arc::from(ordered)
 }
 
 fn resolve_curve_account_color(
@@ -307,7 +455,7 @@ fn resolve_curve_account_color(
     let non_unattr_pos = ordered_accounts
         .iter()
         .filter(|id| id.as_str() != "unattributed")
-        .position(|id| id == &norm)
+        .position(|id| id.as_str() == norm)
         .unwrap_or(0);
     let slot = SESSION_ACCOUNT_COLOR_SLOTS[non_unattr_pos % SESSION_ACCOUNT_COLOR_SLOTS.len()];
     palette.chart_series[slot]
@@ -339,7 +487,7 @@ fn compute_curve_attribution_signature(
     fnv1a_i64(&mut hash, segments.len() as i64);
     for seg in segments {
         fnv1a_i64(&mut hash, seg.segment_index as i64);
-        fnv1a_str(&mut hash, &norm_curve_account_id(&seg.account_id));
+        fnv1a_str(&mut hash, norm_curve_account_id(&seg.account_id));
         fnv1a_i64(&mut hash, seg.start_step_idx);
         fnv1a_i64(&mut hash, seg.end_step_idx);
         fnv1a_i64(&mut hash, seg.steps_count as i64);
@@ -348,7 +496,7 @@ fn compute_curve_attribution_signature(
     fnv1a_i64(&mut hash, step_series.len() as i64);
     for pt in step_series {
         fnv1a_i64(&mut hash, pt.step_idx);
-        fnv1a_str(&mut hash, &norm_curve_account_id(&pt.account_id));
+        fnv1a_str(&mut hash, norm_curve_account_id(&pt.account_id));
     }
     hash
 }
@@ -372,7 +520,6 @@ fn build_prepared_curve_cache(
     let mut ctx_vals = Vec::with_capacity(step_series.len());
     let mut ttft_vals = Vec::with_capacity(step_series.len());
     let mut tps_vals = Vec::with_capacity(step_series.len());
-    let mut step_accounts = Vec::with_capacity(step_series.len());
     let mut compaction_indices = Vec::new();
     let mut stage_runs: Vec<(usize, usize, String)> = Vec::new();
 
@@ -407,19 +554,19 @@ fn build_prepared_curve_cache(
         }
         let norm_acct = norm_curve_account_id(&pt.account_id);
         if let Some(last_run) = stage_runs.last_mut()
-            && last_run.2 == norm_acct
+            && last_run.2.as_str() == norm_acct
         {
             last_run.1 = i + 1;
         } else {
-            stage_runs.push((i, i + 1, norm_acct.clone()));
+            stage_runs.push((i, i + 1, norm_acct.to_string()));
         }
-        step_accounts.push(norm_acct);
     }
 
     let first_step_idx = step_series.first().map(|p| p.step_idx).unwrap_or(0);
     let last_step_idx = step_series.last().map(|p| p.step_idx).unwrap_or(0);
-    let full_ctx_max = peak_context.unwrap_or(1).max(1) as f64;
+    let full_ctx_peak = peak_context.unwrap_or(0) as f64;
     let distinct_accounts = ordered_accounts.len();
+    let minimap_ctx_decimated = Arc::from(decimate_polyline_minmax_with_gaps(&ctx_vals, 720));
 
     CachedCurvePrepared {
         session_id: session_id.to_string(),
@@ -442,10 +589,10 @@ fn build_prepared_curve_cache(
         ctx_vals: Arc::from(ctx_vals),
         ttft_vals: Arc::from(ttft_vals),
         tps_vals: Arc::from(tps_vals),
-        step_accounts: Arc::from(step_accounts),
         compaction_indices: Arc::from(compaction_indices),
         stage_runs: Arc::from(stage_runs),
-        full_ctx_max,
+        minimap_ctx_decimated,
+        full_ctx_peak,
     }
 }
 
@@ -521,7 +668,7 @@ fn paint_horizontal_grid(bounds: Bounds<Pixels>, palette: PanelPalette, window: 
     }
 }
 
-fn paint_hover_crosshair(
+pub(crate) fn paint_hover_crosshair(
     bounds: Bounds<Pixels>,
     hover_local_idx: Option<usize>,
     total: usize,
@@ -551,16 +698,27 @@ fn paint_hover_crosshair(
     ));
 }
 
-fn paint_polyline_series(
+/// Paints a pre-decimated polyline. Each vertex carries an explicit `gap` flag from
+/// [`decimate_polyline_minmax_with_gaps`]: `true` marks a real `None` breakpoint in the source
+/// series (start a fresh sub-path, never bridge it), `false` means the vertex continues the
+/// current run even when its source index jumps more than 1 because min/max downsampling emits
+/// sparse indices within one contiguous run. Single-vertex runs are painted as 4px dots so
+/// isolated points are preserved at any source length.
+fn paint_decimated_polyline(
     bounds: Bounds<Pixels>,
-    values: &[Option<f64>],
+    pts: &[(usize, f64, bool)],
+    total_len: usize,
     max_val: f64,
     stroke_width: f32,
     color: Hsla,
     window: &mut Window,
 ) {
-    let n = values.len();
-    if n == 0 || max_val <= 0.0 || bounds.size.width <= px(1.) || bounds.size.height <= px(2.) {
+    if total_len == 0
+        || pts.is_empty()
+        || max_val <= 0.0
+        || bounds.size.width <= px(1.)
+        || bounds.size.height <= px(2.)
+    {
         return;
     }
     let pad_y = 6.0_f32;
@@ -568,13 +726,12 @@ fn paint_polyline_series(
     let y0 = f32::from(bounds.origin.y);
     let w = f32::from(bounds.size.width);
     let plot_h = (f32::from(bounds.size.height) - pad_y * 2.0).max(2.0);
-    let max_cols = (w.max(64.0) as usize).min(1400);
 
     let x_at = |i: usize| -> f32 {
-        if n == 1 {
+        if total_len == 1 {
             x0 + w * 0.5
         } else {
-            x0 + ((i as f32 + 0.5) / n as f32) * w
+            x0 + ((i as f32 + 0.5) / total_len as f32) * w
         }
     };
     let y_at = |v: f64| -> f32 {
@@ -582,69 +739,47 @@ fn paint_polyline_series(
         y0 + pad_y + (1.0 - ratio) * plot_h
     };
 
-    if n > max_cols {
-        let pts = decimate_polyline_minmax(values, max_cols);
-        if pts.len() >= 2 {
-            let mut builder = PathBuilder::stroke(px(stroke_width));
-            builder.move_to(point(px(x_at(pts[0].0)), px(y_at(pts[0].1))));
-            for &(i, v) in pts.iter().skip(1) {
-                builder.line_to(point(px(x_at(i)), px(y_at(v))));
-            }
-            if let Ok(path) = builder.build() {
-                window.paint_path(path, color);
-            }
-        } else if let Some(&(i, v)) = pts.first() {
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(px(x_at(i) - 2.0), px(y_at(v) - 2.0)),
-                    size(px(4.), px(4.)),
-                ),
-                color,
-            ));
-        }
+    let ops = decimated_polyline_geometry(pts, total_len);
+    if ops.is_empty() {
         return;
     }
-
-    let mut builder = PathBuilder::stroke(px(stroke_width));
-    let mut in_run = false;
-    let mut run_points = 0usize;
-    let mut last_single: Option<(f32, f32)> = None;
-
-    for (i, raw) in values.iter().enumerate() {
-        if let Some(v) = raw.filter(|v| v.is_finite() && *v >= 0.0) {
-            let p = point(px(x_at(i)), px(y_at(v)));
-            if !in_run {
-                builder.move_to(p);
-                in_run = true;
-                run_points = 1;
-                last_single = Some((f32::from(p.x), f32::from(p.y)));
-            } else {
-                builder.line_to(p);
-                run_points += 1;
-                last_single = None;
+    let mut stroke = PathBuilder::stroke(px(stroke_width));
+    let mut stroke_segments = 0usize;
+    for op in &ops {
+        match *op {
+            DecimatedPolylineOp::Move(i, v) => {
+                stroke.move_to(point(px(x_at(i)), px(y_at(v))));
             }
-        } else {
-            in_run = false;
+            DecimatedPolylineOp::Line(i, v) => {
+                stroke.line_to(point(px(x_at(i)), px(y_at(v))));
+                stroke_segments += 1;
+            }
+            DecimatedPolylineOp::Dot(i, v) => {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(x_at(i) - 2.0), px(y_at(v) - 2.0)),
+                        size(px(4.), px(4.)),
+                    ),
+                    color,
+                ));
+            }
         }
     }
-    if run_points >= 2
-        && let Ok(path) = builder.build()
+    if stroke_segments > 0
+        && let Ok(path) = stroke.build()
     {
         window.paint_path(path, color);
-    } else if let Some((px_x, px_y)) = last_single {
-        window.paint_quad(fill(
-            Bounds::new(point(px(px_x - 2.0), px(px_y - 2.0)), size(px(4.), px(4.))),
-            color,
-        ));
     }
 }
 
-/// Renders a possibly sparse time series with solid adjacent strokes, translucent gap bridges,
-/// vertex markers when sparse, and optional soft-cap clip dots along the top edge.
+/// Renders a pre-decimated possibly sparse time series with batched contiguous solid strokes,
+/// translucent gap bridges, optional sparse vertex markers, and optional soft-cap clip dots.
 #[allow(clippy::too_many_arguments)]
 fn paint_bridged_polyline_series(
     bounds: Bounds<Pixels>,
-    values: &[Option<f64>],
+    pts: &[(usize, f64)],
+    n: usize,
+    max_cols: usize,
     scale_max: f64,
     is_clipped: bool,
     stroke_width: f32,
@@ -652,8 +787,10 @@ fn paint_bridged_polyline_series(
     clip_dot_color: Hsla,
     window: &mut Window,
 ) {
-    let n = values.len();
     if n == 0 || scale_max <= 0.0 || bounds.size.width <= px(1.) || bounds.size.height <= px(2.) {
+        return;
+    }
+    if pts.is_empty() {
         return;
     }
     let pad_y = 6.0_f32;
@@ -661,7 +798,6 @@ fn paint_bridged_polyline_series(
     let y0 = f32::from(bounds.origin.y);
     let w = f32::from(bounds.size.width);
     let plot_h = (f32::from(bounds.size.height) - pad_y * 2.0).max(2.0);
-    let max_cols = (w.max(64.0) as usize).min(1400);
 
     let x_at = |i: usize| -> f32 {
         if n == 1 {
@@ -675,10 +811,6 @@ fn paint_bridged_polyline_series(
         y0 + pad_y + (1.0 - ratio) * plot_h
     };
 
-    let pts = decimate_polyline_minmax(values, max_cols);
-    if pts.is_empty() {
-        return;
-    }
     if pts.len() == 1 {
         let (i, v) = pts[0];
         window.paint_quad(fill(
@@ -694,6 +826,7 @@ fn paint_bridged_polyline_series(
     let is_sparse = n <= max_cols && pts.len() * 3 < n;
     let mut solid = PathBuilder::stroke(px(stroke_width));
     let mut solid_segs = 0usize;
+    let mut solid_in_run = false;
     let mut bridge = PathBuilder::stroke(px((stroke_width - 0.5).max(1.0)));
     let mut bridge_segs = 0usize;
 
@@ -702,10 +835,14 @@ fn paint_bridged_polyline_series(
         let p0 = point(px(x_at(prev.0)), px(y_at(prev.1)));
         let p1 = point(px(x_at(cur.0)), px(y_at(cur.1)));
         if n > max_cols || cur.0.saturating_sub(prev.0) <= 1 {
-            solid.move_to(p0);
+            if !solid_in_run {
+                solid.move_to(p0);
+                solid_in_run = true;
+            }
             solid.line_to(p1);
             solid_segs += 1;
         } else {
+            solid_in_run = false;
             bridge.move_to(p0);
             bridge.line_to(p1);
             bridge_segs += 1;
@@ -724,7 +861,7 @@ fn paint_bridged_polyline_series(
     }
 
     if is_sparse {
-        for &(i, v) in &pts {
+        for &(i, v) in pts {
             window.paint_quad(fill(
                 Bounds::new(
                     point(px(x_at(i) - 1.5), px(y_at(v) - 1.5)),
@@ -735,7 +872,7 @@ fn paint_bridged_polyline_series(
         }
     }
     if is_clipped {
-        for &(i, v) in &pts {
+        for &(i, v) in pts {
             if v > scale_max {
                 window.paint_quad(fill(
                     Bounds::new(
@@ -765,6 +902,8 @@ fn paint_compaction_markers_from_indices(
     let x0 = f32::from(bounds.origin.x);
     let y0 = f32::from(bounds.origin.y);
     let h = bounds.size.height;
+    let mut diamonds = PathBuilder::fill();
+    let mut diamond_count = 0usize;
 
     for &abs_i in compaction_indices {
         if abs_i < v_start {
@@ -783,8 +922,7 @@ fn paint_compaction_markers_from_indices(
             Bounds::new(point(px(cx - 0.6), bounds.origin.y), size(px(1.2), h)),
             color.opacity(0.85),
         ));
-        let mut dot = PathBuilder::fill();
-        dot.add_polygon(
+        diamonds.add_polygon(
             &[
                 point(px(cx), px(y0 + 1.0)),
                 point(px(cx + 3.5), px(y0 + 4.5)),
@@ -793,9 +931,12 @@ fn paint_compaction_markers_from_indices(
             ],
             true,
         );
-        if let Ok(path) = dot.build() {
-            window.paint_path(path, color);
-        }
+        diamond_count += 1;
+    }
+    if diamond_count > 0
+        && let Ok(path) = diamonds.build()
+    {
+        window.paint_path(path, color);
     }
 }
 
@@ -858,9 +999,15 @@ fn wrap_curve_interactions(
                 };
                 if next_hover != prev_hover {
                     this.usage.curve_viewport.hover_idx = next_hover;
-                    changed = true;
+                    if !changed {
+                        // Hover-only change: update isolated child readout & crosshair entities
+                        // without notifying the root `ControlPanelView`.
+                        this.update_curve_hover_views(cx);
+                        return;
+                    }
                 }
                 if changed {
+                    this.update_curve_hover_views(cx);
                     cx.notify();
                 }
             }),
@@ -880,7 +1027,7 @@ fn wrap_curve_interactions(
                 && this.usage.curve_viewport.hover_idx.is_some()
             {
                 this.usage.curve_viewport.hover_idx = None;
-                cx.notify();
+                this.update_curve_hover_views(cx);
             }
         }))
         .child(inner)
@@ -888,6 +1035,27 @@ fn wrap_curve_interactions(
 }
 
 impl ControlPanelView {
+    pub(crate) fn update_curve_hover_views(&self, cx: &mut Context<Self>) {
+        let hover_abs = self.usage.curve_viewport.hover_idx;
+        let (v_start, v_end) = self
+            .usage
+            .curve_viewport
+            .clamped_range(self.usage.curve_viewport.total);
+        let hover_local =
+            hover_abs.and_then(|i| (i >= v_start && i < v_end).then_some(i - v_start));
+        self.curve_readout_view.update(cx, |v, cx| {
+            v.set_hover(hover_abs, cx);
+        });
+        self.curve_crosshair_ctx.update(cx, |v, cx| {
+            v.set_hover_local(hover_local, cx);
+        });
+        self.curve_crosshair_cache.update(cx, |v, cx| {
+            v.set_hover_local(hover_local, cx);
+        });
+        self.curve_crosshair_speed.update(cx, |v, cx| {
+            v.set_hover_local(hover_local, cx);
+        });
+    }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_interactive_session_tri_axis_curves(
         &mut self,
@@ -951,8 +1119,88 @@ impl ControlPanelView {
 
         let adaptive_max_bars =
             compute_cache_hit_max_bars(self.usage.curve_viewport.last_canvas_width);
-        let is_bucket_merged = visible_len > adaptive_max_bars;
-        let cache_buckets = bucket_cache_hit_min(visible_slice, adaptive_max_bars);
+        let decimate_max_cols =
+            (self.usage.curve_viewport.last_canvas_width.max(64.0) as usize).min(1400);
+        let vp_cache_hit = self
+            .usage
+            .viewport_curves_cache
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| {
+                c.session_id == session_id
+                    && c.attribution_signature == attribution_signature
+                    && c.is_decode == is_decode
+                    && c.v_start == v_start
+                    && c.v_end == v_end
+                    && c.adaptive_max_bars == adaptive_max_bars
+                    && c.decimate_max_cols == decimate_max_cols
+            });
+        if !vp_cache_hit {
+            let is_bucket_merged = visible_len > adaptive_max_bars;
+            let cache_buckets = Arc::from(bucket_cache_hit_min(visible_slice, adaptive_max_bars));
+            let ctx_peak = prepared.ctx_vals[v_start..v_end]
+                .iter()
+                .filter_map(|v| *v)
+                .fold(0.0_f64, f64::max);
+            let ctx_scale_max = crate::usage_chart_cache::compute_context_y_ceiling(
+                ctx_peak,
+                self.usage.context_chart_cap_tokens,
+            );
+            let (ttft_scale_max, ttft_raw_max, ttft_clipped) =
+                compute_soft_cap_max(&prepared.ttft_vals[v_start..v_end], 100.0);
+            let max_tps = prepared.tps_vals[v_start..v_end]
+                .iter()
+                .filter_map(|v| *v)
+                .fold(10.0_f64, f64::max);
+            let ctx_decimated = Arc::from(decimate_polyline_minmax_with_gaps(
+                &prepared.ctx_vals[v_start..v_end],
+                decimate_max_cols,
+            ));
+            let ttft_decimated = Arc::from(decimate_polyline_minmax(
+                &prepared.ttft_vals[v_start..v_end],
+                decimate_max_cols,
+            ));
+            let tps_decimated = Arc::from(decimate_polyline_minmax(
+                &prepared.tps_vals[v_start..v_end],
+                decimate_max_cols,
+            ));
+            *self.usage.viewport_curves_cache.borrow_mut() =
+                Some(crate::usage_chart_cache::CachedViewportCurves {
+                    session_id: session_id.to_string(),
+                    attribution_signature,
+                    is_decode,
+                    v_start,
+                    v_end,
+                    adaptive_max_bars,
+                    decimate_max_cols,
+                    is_bucket_merged,
+                    cache_buckets,
+                    ctx_peak,
+                    ctx_scale_max,
+                    ttft_scale_max,
+                    ttft_raw_max,
+                    ttft_clipped,
+                    max_tps,
+                    ctx_decimated,
+                    ttft_decimated,
+                    tps_decimated,
+                });
+        }
+        let vp_cache = self
+            .usage
+            .viewport_curves_cache
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .clone();
+        let is_bucket_merged = vp_cache.is_bucket_merged;
+        let cache_buckets = vp_cache.cache_buckets;
+        let ctx_peak = vp_cache.ctx_peak;
+        let ctx_scale_max = vp_cache.ctx_scale_max;
+        let ttft_scale_max = vp_cache.ttft_scale_max;
+        let ttft_raw_max = vp_cache.ttft_raw_max;
+        let ttft_clipped = vp_cache.ttft_clipped;
+        let max_tps = vp_cache.max_tps;
 
         let first_visible_step = visible_slice.first().map(|p| p.step_idx).unwrap_or(0);
         let last_visible_step = visible_slice.last().map(|p| p.step_idx).unwrap_or(0);
@@ -962,39 +1210,41 @@ impl ControlPanelView {
             format!("轨迹 #{first_visible_step}–#{last_visible_step} · {zoom_pct}%")
         };
 
-        let readout_text = match hover_abs_idx.and_then(|i| step_series.get(i)) {
-            Some(pt) => {
-                let mut text = format_step_hover_readout(pt, accounts, is_decode);
-                if is_bucket_merged
-                    && let Some(local) = hover_local_idx
-                    && let Some(b) = cache_buckets
-                        .iter()
-                        .find(|b| local >= b.start_idx && local <= b.end_idx)
-                    && b.step_count > 1
-                {
-                    let min_s = fmt_opt_pct(b.min_rate);
-                    let max_s = fmt_opt_pct(b.max_rate);
-                    let bust_s = if b.bust_count > 0 {
-                        format!(" · 突变 {} 次", b.bust_count)
-                    } else {
-                        String::new()
-                    };
-                    text.push_str(&format!(
-                        "  [分桶 #{}-#{}: {}–{}{}]",
-                        b.start_step_idx, b.end_step_idx, min_s, max_s, bust_s
-                    ));
-                }
-                text
-            }
-            None => format!(
-                "共 {} 次调用 · 峰值 {} · 命中 {} · 压缩 {} · 突变 {} · 底部概览窗滚轮缩放/拖拽",
-                stats.step_count,
-                fmt_opt_tokens(stats.peak_context),
-                fmt_opt_pct(stats.avg_cache_hit),
-                stats.compaction_count,
-                stats.cache_bust_count
-            ),
-        };
+        let default_readout = format!(
+            "共 {} 次调用 · 峰值 {} · 步均命中 {} · 压缩 {} · 突变 {} · 底部概览窗滚轮缩放/拖拽",
+            stats.step_count,
+            fmt_opt_tokens(stats.peak_context),
+            fmt_opt_pct(stats.avg_cache_hit),
+            stats.compaction_count,
+            stats.cache_bust_count
+        );
+        self.curve_readout_view.update(cx, |v, cx| {
+            v.sync_data(
+                crate::usage_curve_view::CurveHoverSnapshot {
+                    hover_idx: hover_abs_idx,
+                    v_start,
+                    v_end,
+                    is_bucket_merged,
+                    step_series: Arc::from(step_series),
+                    accounts: Arc::from(accounts),
+                    cache_buckets: Arc::clone(&cache_buckets),
+                    default_readout,
+                    is_decode,
+                    palette,
+                    mono: mono.clone(),
+                },
+                cx,
+            );
+        });
+        self.curve_crosshair_ctx.update(cx, |v, cx| {
+            v.sync_data(hover_local_idx, visible_len, palette, cx);
+        });
+        self.curve_crosshair_cache.update(cx, |v, cx| {
+            v.sync_data(hover_local_idx, visible_len, palette, cx);
+        });
+        self.curve_crosshair_speed.update(cx, |v, cx| {
+            v.sync_data(hover_local_idx, visible_len, palette, cx);
+        });
 
         let header = h_flex()
             .w_full()
@@ -1096,27 +1346,7 @@ impl ControlPanelView {
             )
             .into_any_element()
         } else {
-            let readout_bar = div()
-                .id("usage-curve-readout-bar")
-                .test_support()
-                .w_full()
-                .px(px(9.))
-                .py(px(5.))
-                .rounded(px(5.))
-                .bg(palette.surface_subtle)
-                .border_1()
-                .border_color(palette.hairline)
-                .font_family(mono.clone())
-                .text_size(px(11.5))
-                .text_color(if hover_abs_idx.is_some() {
-                    palette.text_primary
-                } else {
-                    palette.text_secondary
-                })
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .child(readout_text);
+            let readout_bar = self.curve_readout_view.clone();
 
             let stage_legend = h_flex()
                 .w_full()
@@ -1187,21 +1417,17 @@ impl ControlPanelView {
             let speed_bounds = Rc::new(Cell::new((0.0_f32, 600.0_f32)));
             let minimap_bounds = Rc::new(Cell::new((0.0_f32, 600.0_f32)));
 
-            let ctx_arc = prepared.ctx_vals.clone();
-            let ttft_arc = prepared.ttft_vals.clone();
-            let tps_arc = prepared.tps_vals.clone();
             let runs_arc = prepared.stage_runs.clone();
             let comp_arc = prepared.compaction_indices.clone();
-            let full_ctx_max = prepared.full_ctx_max;
+            let minimap_ctx_pts = prepared.minimap_ctx_decimated.clone();
+            let full_ctx_max = crate::usage_chart_cache::compute_context_y_ceiling(
+                prepared.full_ctx_peak,
+                self.usage.context_chart_cap_tokens,
+            );
             let total_steps = prepared.step_len;
 
-            // ---- Plot ①: Context occupancy polyline ----
-            let ctx_max = ctx_arc[v_start..v_end]
-                .iter()
-                .filter_map(|v| *v)
-                .fold(1.0_f64, f64::max)
-                .max(1.0);
-            let ctx_vals_paint = ctx_arc.clone();
+            // ---- Plot ①: Context occupancy polyline (550K default baseline + 512K ref line) ----
+            let ctx_dec_paint = vp_cache.ctx_decimated;
             let ctx_runs = runs_arc.clone();
             let ctx_comp = comp_arc.clone();
             let ctx_accts = ordered_accounts.clone();
@@ -1216,10 +1442,27 @@ impl ControlPanelView {
                         bounds, &ctx_runs, v_start, v_end, &ctx_accts, palette, window, 1.0,
                     );
                     paint_horizontal_grid(bounds, palette, window);
-                    paint_polyline_series(
+                    // 512K auto-compaction reference line
+                    let pad_y = 6.0_f32;
+                    let plot_h = (f32::from(bounds.size.height) - pad_y * 2.0).max(2.0);
+                    if ctx_scale_max >= crate::usage_chart_cache::CONTEXT_AUTO_COMPACT_TOKENS {
+                        let ref_ratio = (crate::usage_chart_cache::CONTEXT_AUTO_COMPACT_TOKENS
+                            / ctx_scale_max)
+                            .clamp(0.0, 1.0) as f32;
+                        let ref_y = f32::from(bounds.origin.y) + pad_y + (1.0 - ref_ratio) * plot_h;
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(bounds.origin.x, px(ref_y)),
+                                size(bounds.size.width, px(1.0)),
+                            ),
+                            palette.warning_fg.opacity(0.45),
+                        ));
+                    }
+                    paint_decimated_polyline(
                         bounds,
-                        &ctx_vals_paint[v_start..v_end],
-                        ctx_max,
+                        &ctx_dec_paint,
+                        visible_len,
+                        ctx_scale_max,
                         1.85,
                         palette.accent,
                         window,
@@ -1232,11 +1475,23 @@ impl ControlPanelView {
                         palette.warning_fg,
                         window,
                     );
-                    paint_hover_crosshair(bounds, hover_local_idx, visible_len, palette, window);
                 },
             )
             .w_full()
             .h(px(74.));
+            let ctx_pct = (ctx_peak / ctx_scale_max * 100.0).clamp(0.0, 999.0);
+            let ctx_ceiling_text = format!(
+                "峰值 {} / {} ({:.0}%)",
+                fmt_tokens_compact(ctx_peak as u64),
+                fmt_tokens_compact(ctx_scale_max as u64),
+                ctx_pct
+            );
+            let base = self.usage.context_chart_cap_tokens;
+            let next_base = match base {
+                550_000 => 1_000_000,
+                1_000_000 => 256_000,
+                _ => 550_000,
+            };
             let ctx_plot = v_flex()
                 .w_full()
                 .gap(px(3.))
@@ -1259,7 +1514,48 @@ impl ControlPanelView {
                                 .font_family(mono.clone())
                                 .text_size(px(10.5))
                                 .text_color(palette.text_muted)
-                                .child(format!("峰值 {}", fmt_tokens_compact(ctx_max as u64)))
+                                .child(
+                                    div()
+                                        .id("usage-curve-ctx-ceiling")
+                                        .role(Role::Status)
+                                        .aria_label(ctx_ceiling_text.clone())
+                                        .test_support()
+                                        .child(ctx_ceiling_text),
+                                )
+                                .child(
+                                    Button::new("usage-curve-ctx-baseline")
+                                        .accessibility_id("usage.sessions.context.baseline")
+                                        .accessibility_label(format!(
+                                            "上下文图表纵轴基准 {}，点击切换至 {}",
+                                            fmt_tokens_compact(base),
+                                            fmt_tokens_compact(next_base),
+                                        ))
+                                        .label(format!("基准 {}", fmt_tokens_compact(base)))
+                                        .secondary()
+                                        .xsmall()
+                                        .compact()
+                                        .on_click(cx.listener(move |panel, _, _, cx| {
+                                            panel.change_context_chart_cap(next_base, cx);
+                                        })),
+                                )
+                                .when(
+                                    ctx_scale_max
+                                        >= crate::usage_chart_cache::CONTEXT_AUTO_COMPACT_TOKENS,
+                                    |row| {
+                                        row.child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .child(
+                                                    div()
+                                                        .w(px(8.))
+                                                        .h(px(1.5))
+                                                        .bg(palette.warning_fg.opacity(0.65)),
+                                                )
+                                                .child("512K 压缩线"),
+                                        )
+                                    },
+                                )
                                 .when(stats.compaction_count > 0, |r| {
                                     r.child(
                                         h_flex()
@@ -1280,6 +1576,7 @@ impl ControlPanelView {
                 )
                 .child(
                     div()
+                        .relative()
                         .w_full()
                         .h(px(74.))
                         .rounded(px(6.))
@@ -1289,7 +1586,13 @@ impl ControlPanelView {
                         .child(wrap_curve_interactions(
                             "usage-curve-hit-ctx",
                             ctx_bounds,
-                            ctx_canvas.into_any_element(),
+                            div()
+                                .relative()
+                                .w_full()
+                                .h_full()
+                                .child(ctx_canvas)
+                                .child(self.curve_crosshair_ctx.clone())
+                                .into_any_element(),
                             cx,
                         )),
                 );
@@ -1364,7 +1667,6 @@ impl ControlPanelView {
                             }
                         }
                     }
-                    paint_hover_crosshair(bounds, hover_local_idx, visible_len, palette, window);
                 },
             )
             .w_full()
@@ -1385,9 +1687,9 @@ impl ControlPanelView {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(palette.text_secondary)
                                 .child(if is_bucket_merged {
-                                    "② 缓存命中率（分桶 min 主柱 · max 浅帽）"
+                                    "② 单步缓存命中率（分桶 min 主柱 · max 浅帽）"
                                 } else {
-                                    "② 缓存命中率（逐点细柱）"
+                                    "② 单步缓存命中率（逐点细柱）"
                                 }),
                         )
                         .child(
@@ -1440,25 +1742,25 @@ impl ControlPanelView {
                         .child(wrap_curve_interactions(
                             "usage-curve-hit-cache",
                             cache_bounds,
-                            cache_canvas.into_any_element(),
+                            div()
+                                .relative()
+                                .w_full()
+                                .h_full()
+                                .child(cache_canvas)
+                                .child(self.curve_crosshair_cache.clone())
+                                .into_any_element(),
                             cx,
                         )),
                 );
 
             // ---- Plot ③: Bridged speed polylines + TTFT P95 soft-cap ----
-            let (ttft_scale_max, ttft_raw_max, ttft_clipped) =
-                compute_soft_cap_max(&ttft_arc[v_start..v_end], 100.0);
-            let max_tps = tps_arc[v_start..v_end]
-                .iter()
-                .filter_map(|v| *v)
-                .fold(10.0_f64, f64::max);
             let ttft_color = palette.chart_series[8];
             let tps_color = palette.chart_series[4];
             let speed_runs = runs_arc.clone();
             let speed_comp = comp_arc;
             let speed_accts = ordered_accounts.clone();
-            let ttft_paint = ttft_arc;
-            let tps_paint = tps_arc;
+            let ttft_dec_paint = vp_cache.ttft_decimated;
+            let tps_dec_paint = vp_cache.tps_decimated;
             let speed_b_pre = speed_bounds.clone();
             let speed_canvas = canvas(
                 move |bounds, _, _| {
@@ -1479,7 +1781,9 @@ impl ControlPanelView {
                     paint_horizontal_grid(bounds, palette, window);
                     paint_bridged_polyline_series(
                         bounds,
-                        &ttft_paint[v_start..v_end],
+                        &ttft_dec_paint,
+                        visible_len,
+                        decimate_max_cols,
                         ttft_scale_max,
                         ttft_clipped,
                         1.45,
@@ -1489,7 +1793,9 @@ impl ControlPanelView {
                     );
                     paint_bridged_polyline_series(
                         bounds,
-                        &tps_paint[v_start..v_end],
+                        &tps_dec_paint,
+                        visible_len,
+                        decimate_max_cols,
                         max_tps,
                         false,
                         1.8,
@@ -1505,7 +1811,6 @@ impl ControlPanelView {
                         palette.warning_fg,
                         window,
                     );
-                    paint_hover_crosshair(bounds, hover_local_idx, visible_len, palette, window);
                 },
             )
             .w_full()
@@ -1570,13 +1875,19 @@ impl ControlPanelView {
                         .child(wrap_curve_interactions(
                             "usage-curve-hit-speed",
                             speed_bounds,
-                            speed_canvas.into_any_element(),
+                            div()
+                                .relative()
+                                .w_full()
+                                .h_full()
+                                .child(speed_canvas)
+                                .child(self.curve_crosshair_speed.clone())
+                                .into_any_element(),
                             cx,
                         )),
                 );
 
             // ---- Bottom Overview Minimap (THE ONLY scroll-wheel zoom capture zone) ----
-            let mm_ctx = ctx_arc;
+            let mm_ctx = minimap_ctx_pts;
             let mm_runs = runs_arc;
             let mm_accts = ordered_accounts;
             let mm_b_pre = minimap_bounds.clone();
@@ -1607,9 +1918,10 @@ impl ControlPanelView {
                         window,
                         0.65,
                     );
-                    paint_polyline_series(
+                    paint_decimated_polyline(
                         bounds,
                         &mm_ctx,
+                        total_steps,
                         full_ctx_max,
                         1.25,
                         palette.text_secondary.opacity(0.65),
@@ -1912,7 +2224,7 @@ struct CongestionBucketAgg {
 }
 
 #[derive(Clone, Debug)]
-struct CongestionModelRow {
+pub(crate) struct CongestionModelRow {
     model_key: String,
     model_display: String,
     buckets: [CongestionBucketAgg; 6],
@@ -1985,7 +2297,7 @@ fn sanitize_hog_title(label: &str, detail: &str, category: &str) -> String {
     }
 }
 
-fn fmt_ttl_countdown(ttl_remaining_sec: Option<u64>) -> String {
+pub(crate) fn fmt_ttl_countdown(ttl_remaining_sec: Option<u64>) -> String {
     match ttl_remaining_sec {
         None => "—".to_string(),
         Some(0) => "已过期".to_string(),
@@ -3178,6 +3490,103 @@ impl ControlPanelView {
                 .unwrap_or("—")
                 .to_string();
 
+            let bar_items: Vec<(f32, Hsla, f32, Hsla, f32, Hsla)> = series
+                .iter()
+                .map(|b| {
+                    let tok_h = if max_tokens > 0 && b.total_tokens > 0 {
+                        ((b.total_tokens as f64 / max_tokens as f64) * 96.0).clamp(5.0, 96.0) as f32
+                    } else {
+                        2.0
+                    };
+                    let tok_color = if b.total_tokens > 0 {
+                        palette.chart_series[0]
+                    } else {
+                        palette.elevated
+                    };
+                    let raw_ttft = b.ttft_p50_ms.filter(|v| v.is_finite() && *v >= 0.0);
+                    let (ttft_h, ttft_color) = match raw_ttft {
+                        Some(v) if max_ttft > 0.0 && v > 0.0 => (
+                            ((v / max_ttft) * 96.0).clamp(5.0, 96.0) as f32,
+                            palette.chart_series[8],
+                        ),
+                        Some(_) => (3.0, palette.chart_series[8].opacity(0.45)),
+                        None => (2.0, palette.hairline),
+                    };
+                    let raw_tps = (if is_decode { b.tps_decode } else { b.tps_e2e })
+                        .filter(|v| v.is_finite() && *v >= 0.0);
+                    let (tps_h, tps_color) = match raw_tps {
+                        Some(v) if max_tps > 0.0 && v > 0.0 => (
+                            ((v / max_tps) * 96.0).clamp(5.0, 96.0) as f32,
+                            palette.chart_series[4],
+                        ),
+                        Some(_) => (3.0, palette.chart_series[4].opacity(0.45)),
+                        None => (2.0, palette.hairline),
+                    };
+                    (tok_h, tok_color, ttft_h, ttft_color, tps_h, tps_color)
+                })
+                .collect();
+
+            let trend_canvas = canvas(
+                move |bounds, _, _| bounds,
+                move |bounds, _, window, _| {
+                    let x0 = f32::from(bounds.origin.x);
+                    let y0 = f32::from(bounds.origin.y);
+                    let w = f32::from(bounds.size.width);
+                    let h = f32::from(bounds.size.height);
+                    if w <= 1.0 || h <= 2.0 {
+                        return;
+                    }
+                    // 50% midline
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(x0), px(y0 + 53.0)), size(px(w), px(1.0))),
+                        palette.hairline.opacity(0.65),
+                    ));
+                    let n = bar_items.len();
+                    if n == 0 {
+                        return;
+                    }
+                    let inner_x = x0 + 8.0;
+                    let inner_w = (w - 16.0).max(1.0);
+                    let gap_group = 6.0_f32;
+                    let slot_w =
+                        ((inner_w - gap_group * n.saturating_sub(1) as f32) / n as f32).max(6.0);
+                    let bar_gap = 2.0_f32;
+                    let bar_w = ((slot_w - bar_gap * 2.0) / 3.0).clamp(2.0, 11.0);
+                    let group_content_w = bar_w * 3.0 + bar_gap * 2.0;
+                    let baseline_y = y0 + h;
+                    for (i, &(tok_h, tok_c, ttft_h, ttft_c, tps_h, tps_c)) in
+                        bar_items.iter().enumerate()
+                    {
+                        let gx = inner_x
+                            + i as f32 * (slot_w + gap_group)
+                            + (slot_w - group_content_w) * 0.5;
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(px(gx), px(baseline_y - tok_h)),
+                                size(px(bar_w), px(tok_h)),
+                            ),
+                            tok_c,
+                        ));
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(px(gx + bar_w + bar_gap), px(baseline_y - ttft_h)),
+                                size(px(bar_w), px(ttft_h)),
+                            ),
+                            ttft_c,
+                        ));
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(px(gx + (bar_w + bar_gap) * 2.0), px(baseline_y - tps_h)),
+                                size(px(bar_w), px(tps_h)),
+                            ),
+                            tps_c,
+                        ));
+                    }
+                },
+            )
+            .w_full()
+            .h(px(108.));
+
             let bars_strip = v_flex()
                 .w_full()
                 .pt(px(4.))
@@ -3201,88 +3610,7 @@ impl ControlPanelView {
                         .border_t_1()
                         .border_b_1()
                         .border_color(palette.hairline)
-                        .child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .right_0()
-                                .top(px(53.))
-                                .h(px(1.))
-                                .bg(palette.hairline.opacity(0.65)),
-                        )
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .h_full()
-                                .px(px(8.))
-                                .items_end()
-                                .gap(px(6.))
-                                .children(series.iter().map(|b| {
-                                    let tok_h = if max_tokens > 0 && b.total_tokens > 0 {
-                                        ((b.total_tokens as f64 / max_tokens as f64) * 96.0)
-                                            .clamp(5.0, 96.0)
-                                            as f32
-                                    } else {
-                                        2.0
-                                    };
-                                    let raw_ttft =
-                                        b.ttft_p50_ms.filter(|v| v.is_finite() && *v >= 0.0);
-                                    let (ttft_h, ttft_color) = match raw_ttft {
-                                        Some(v) if max_ttft > 0.0 && v > 0.0 => (
-                                            ((v / max_ttft) * 96.0).clamp(5.0, 96.0) as f32,
-                                            palette.chart_series[8],
-                                        ),
-                                        Some(_) => (3.0, palette.chart_series[8].opacity(0.45)),
-                                        None => (2.0, palette.hairline),
-                                    };
-                                    let raw_tps =
-                                        (if is_decode { b.tps_decode } else { b.tps_e2e })
-                                            .filter(|v| v.is_finite() && *v >= 0.0);
-                                    let (tps_h, tps_color) = match raw_tps {
-                                        Some(v) if max_tps > 0.0 && v > 0.0 => (
-                                            ((v / max_tps) * 96.0).clamp(5.0, 96.0) as f32,
-                                            palette.chart_series[4],
-                                        ),
-                                        Some(_) => (3.0, palette.chart_series[4].opacity(0.45)),
-                                        None => (2.0, palette.hairline),
-                                    };
-                                    h_flex()
-                                        .flex_1()
-                                        .min_w(px(10.))
-                                        .h_full()
-                                        .items_end()
-                                        .justify_center()
-                                        .gap(px(2.))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .max_w(px(11.))
-                                                .h(px(tok_h))
-                                                .rounded(px(2.))
-                                                .bg(if b.total_tokens > 0 {
-                                                    palette.chart_series[0]
-                                                } else {
-                                                    palette.elevated
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .max_w(px(11.))
-                                                .h(px(ttft_h))
-                                                .rounded(px(2.))
-                                                .bg(ttft_color),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .max_w(px(11.))
-                                                .h(px(tps_h))
-                                                .rounded(px(2.))
-                                                .bg(tps_color),
-                                        )
-                                })),
-                        ),
+                        .child(trend_canvas),
                 )
                 .child(
                     h_flex()
@@ -3374,10 +3702,21 @@ impl ControlPanelView {
         palette: PanelPalette,
         mono: &SharedString,
     ) -> impl IntoElement {
-        let matrix = aggregate_congestion_matrix(
+        let cong_sig = crate::usage_chart_cache::congestion_signature(
             &self.usage.dashboard.congestion_radar,
             &self.usage.dashboard.models,
         );
+        let matrix: Arc<[CongestionModelRow]> = {
+            let mut cache = self.usage.overview_charts_cache.borrow_mut();
+            if cache.congestion_sig != cong_sig {
+                cache.congestion_matrix = Arc::from(aggregate_congestion_matrix(
+                    &self.usage.dashboard.congestion_radar,
+                    &self.usage.dashboard.models,
+                ));
+                cache.congestion_sig = cong_sig;
+            }
+            Arc::clone(&cache.congestion_matrix)
+        };
         let aria_summary = build_congestion_aria_label(&matrix);
 
         let header = h_flex()
@@ -3465,7 +3804,7 @@ impl ControlPanelView {
             let rows = v_flex()
                 .w_full()
                 .gap(px(6.))
-                .children(matrix.into_iter().map(|row| {
+                .children(matrix.iter().map(|row| {
                     h_flex()
                         .id(SharedString::from(format!(
                             "usage-congestion-model-{}",
@@ -3482,9 +3821,9 @@ impl ControlPanelView {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(palette.text_primary)
                                 .truncate()
-                                .child(row.model_display),
+                                .child(row.model_display.clone()),
                         )
-                        .children(row.buckets.into_iter().map(|cell| {
+                        .children(row.buckets.iter().map(|cell| {
                             let (bg, fg, sub_fg) = match cell.severity {
                                 CongestionSeverity::Empty => (
                                     palette.surface_subtle,
@@ -3582,20 +3921,52 @@ impl ControlPanelView {
         let days = &self.usage.dashboard.heatmap_52w;
         let aria_summary = build_heatmap_aria_label(days);
 
-        let active_days = days
-            .iter()
-            .filter(|d| d.total_tokens > 0 || d.requests > 0 || d.level > 0)
-            .count();
-        let total_requests = days
-            .iter()
-            .fold(0u64, |acc, d| acc.saturating_add(d.requests));
-        let total_tokens = days
-            .iter()
-            .fold(0u64, |acc, d| acc.saturating_add(d.total_tokens));
-        let peak_day = days
-            .iter()
-            .filter(|d| d.total_tokens > 0)
-            .max_by_key(|d| d.total_tokens);
+        let hm_sig = crate::usage_chart_cache::heatmap_signature(days);
+        let (columns, stats) = {
+            let mut cache = self.usage.overview_charts_cache.borrow_mut();
+            if cache.heatmap_sig != hm_sig {
+                let active_days = days
+                    .iter()
+                    .filter(|d| d.total_tokens > 0 || d.requests > 0 || d.level > 0)
+                    .count();
+                let total_requests = days
+                    .iter()
+                    .fold(0u64, |acc, d| acc.saturating_add(d.requests));
+                let total_tokens = days
+                    .iter()
+                    .fold(0u64, |acc, d| acc.saturating_add(d.total_tokens));
+                let peak_day = days
+                    .iter()
+                    .filter(|d| d.total_tokens > 0)
+                    .max_by_key(|d| d.total_tokens);
+                let cols_raw = build_heatmap_columns(days);
+                let cols_levels: Vec<[Option<u8>; 7]> = cols_raw
+                    .into_iter()
+                    .map(|week| week.map(|slot| slot.map(|d| d.level)))
+                    .collect();
+                cache.heatmap_columns = Arc::from(cols_levels);
+                cache.heatmap_stats = crate::usage_chart_cache::HeatmapCachedStats {
+                    active_days,
+                    total_requests,
+                    total_tokens,
+                    peak_date: peak_day.map(|p| p.date.clone()),
+                    peak_tokens: peak_day.map(|p| p.total_tokens).unwrap_or(0),
+                    start_date: days
+                        .first()
+                        .map(|d| d.date.clone())
+                        .unwrap_or_else(|| "—".to_string()),
+                    end_date: days
+                        .last()
+                        .map(|d| d.date.clone())
+                        .unwrap_or_else(|| "—".to_string()),
+                };
+                cache.heatmap_sig = hm_sig;
+            }
+            (
+                Arc::clone(&cache.heatmap_columns),
+                cache.heatmap_stats.clone(),
+            )
+        };
 
         let header = h_flex()
             .w_full()
@@ -3622,26 +3993,26 @@ impl ControlPanelView {
                     .gap(px(6.))
                     .flex_wrap()
                     .child(render_soft_pill(
-                        format!("活跃 {active_days} 天"),
+                        format!("活跃 {} 天", stats.active_days),
                         palette.accent_soft,
                         palette.accent_text,
                     ))
                     .child(render_soft_pill(
-                        format!("请求 {total_requests} 次"),
+                        format!("请求 {} 次", stats.total_requests),
                         palette.surface_subtle,
                         palette.text_secondary,
                     ))
                     .child(render_soft_pill(
-                        format!("总计 {}", fmt_tokens_compact(total_tokens)),
+                        format!("总计 {}", fmt_tokens_compact(stats.total_tokens)),
                         palette.surface_subtle,
                         palette.text_primary,
                     ))
-                    .when_some(peak_day, |this, peak| {
+                    .when_some(stats.peak_date, |this, peak_date| {
                         this.child(render_soft_pill(
                             format!(
                                 "峰值 {} · {}",
-                                peak.date,
-                                fmt_tokens_compact(peak.total_tokens)
+                                peak_date,
+                                fmt_tokens_compact(stats.peak_tokens)
                             ),
                             palette.success_bg,
                             palette.success_fg,
@@ -3657,9 +4028,11 @@ impl ControlPanelView {
             )
             .into_any_element()
         } else {
-            let columns = build_heatmap_columns(days);
-            let start_date = days.first().map(|d| d.date.as_str()).unwrap_or("—");
-            let end_date = days.last().map(|d| d.date.as_str()).unwrap_or("—");
+            let col_count = columns.len();
+            let cell_sz = 10.0_f32;
+            let cell_gap = 3.0_f32;
+            let grid_w = (col_count as f32 * (cell_sz + cell_gap) - cell_gap).max(cell_sz);
+            let grid_h = 7.0 * (cell_sz + cell_gap) - cell_gap;
 
             let weekday_axis = v_flex().gap(px(3.)).pr(px(4.)).flex_shrink_0().children(
                 WEEKDAY_LABELS.iter().enumerate().map(|(r_idx, label)| {
@@ -3674,25 +4047,32 @@ impl ControlPanelView {
                 }),
             );
 
-            let matrix_grid = h_flex()
-                .gap(px(3.))
-                .items_start()
-                .children(columns.into_iter().map(|week_col| {
-                    v_flex()
-                        .gap(px(3.))
-                        .children(week_col.into_iter().map(|slot| {
-                            match slot {
-                                Some(day) => div()
-                                    .size(px(10.))
-                                    .rounded(px(2.))
-                                    .bg(heatmap_cell_color(day.level, palette)),
-                                None => div()
-                                    .size(px(10.))
-                                    .rounded(px(2.))
-                                    .bg(palette.surface_subtle),
-                            }
-                        }))
-                }));
+            let cols_for_paint = columns;
+            let matrix_canvas = canvas(
+                move |bounds, _, _| bounds,
+                move |bounds, _, window, _| {
+                    let x0 = f32::from(bounds.origin.x);
+                    let y0 = f32::from(bounds.origin.y);
+                    let stride = cell_sz + cell_gap;
+                    for (c_idx, week_col) in cols_for_paint.iter().enumerate() {
+                        let cx = x0 + c_idx as f32 * stride;
+                        for (r_idx, slot) in week_col.iter().enumerate() {
+                            let cy = y0 + r_idx as f32 * stride;
+                            let color = match slot {
+                                Some(level) => heatmap_cell_color(*level, palette),
+                                None => palette.surface_subtle,
+                            };
+                            window.paint_quad(fill(
+                                Bounds::new(point(px(cx), px(cy)), size(px(cell_sz), px(cell_sz))),
+                                color,
+                            ));
+                        }
+                    }
+                },
+            )
+            .w(px(grid_w))
+            .h(px(grid_h))
+            .flex_shrink_0();
 
             let footer = h_flex()
                 .w_full()
@@ -3704,7 +4084,7 @@ impl ControlPanelView {
                         .font_family(mono.clone())
                         .text_size(px(12.))
                         .text_color(palette.text_muted)
-                        .child(format!("{start_date}  至  {end_date}")),
+                        .child(format!("{}  至  {}", stats.start_date, stats.end_date)),
                 )
                 .child(
                     h_flex()
@@ -3741,8 +4121,9 @@ impl ControlPanelView {
                         .bg(palette.surface_subtle)
                         .items_center()
                         .gap(px(6.))
+                        .overflow_hidden()
                         .child(weekday_axis)
-                        .child(matrix_grid),
+                        .child(matrix_canvas),
                 )
                 .child(footer)
                 .into_any_element()
@@ -3771,25 +4152,8 @@ impl ControlPanelView {
         mono: &SharedString,
     ) -> impl IntoElement {
         let diag = &self.usage.dashboard.cache_diagnostics;
-        let ctx = &self.usage.dashboard.active_context;
         let effective_ttl = self.usage.effective_ttl_remaining_sec();
-        let ttl_warn_sec = self.usage.ttl_warn_sec;
         let aria_summary = build_cache_aria_label(diag, effective_ttl);
-
-        let ttl_text = fmt_ttl_countdown(effective_ttl);
-        let ttl_source_cjk = translate_ttl_source(&ctx.ttl_source);
-        let (ttl_bg, ttl_fg) = match effective_ttl {
-            None => (palette.surface_subtle, palette.text_muted),
-            Some(_) if is_ttl_warning(effective_ttl, ttl_warn_sec) => {
-                (palette.warning_bg, palette.warning_fg)
-            }
-            Some(_) => (palette.success_bg, palette.success_fg),
-        };
-        let ttl_pill_label = if effective_ttl.is_some() {
-            format!("缓存余量 {ttl_text} · {ttl_source_cjk}")
-        } else {
-            "缓存余量 —".to_string()
-        };
 
         let header = h_flex()
             .w_full()
@@ -3815,7 +4179,7 @@ impl ControlPanelView {
                     .items_center()
                     .gap(px(6.))
                     .flex_wrap()
-                    .child(render_soft_pill(ttl_pill_label, ttl_bg, ttl_fg))
+                    .child(self.usage_ttl_cache_view.clone())
                     .child(render_soft_pill(
                         format!(
                             "估算浪费 {} Token",
@@ -4687,7 +5051,10 @@ mod tests {
             },
         ];
         let ordered = collect_ordered_curve_accounts(&series, &[]);
-        assert_eq!(ordered, vec!["acct-a", "acct-b"]);
+        assert_eq!(
+            ordered.as_ref(),
+            &["acct-a".to_string(), "acct-b".to_string()]
+        );
 
         let decode_stats = build_prepared_curve_cache("test", &series, &[], true).stats;
         assert_eq!(decode_stats.step_count, 2);

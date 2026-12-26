@@ -14,10 +14,10 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Mutex,
-        mpsc::{self, Receiver, Sender},
+        mpsc::{self, Sender},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 pub fn is_supported_control_action(action: &str) -> bool {
@@ -127,9 +127,43 @@ pub struct ControlCallError {
     pub admin_required: bool,
 }
 
+type FileStamp = Option<(u64, Option<SystemTime>)>;
+
+struct EffectiveSettingsCache {
+    config_stamp: FileStamp,
+    runtime_stamp: FileStamp,
+    pid_mask: u8,
+    state_dir: PathBuf,
+    settings: Settings,
+}
+
+fn file_stamp(path: &Path) -> FileStamp {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+fn compute_pid_mask(state_dir: &Path) -> u8 {
+    let mut mask = 0u8;
+    for (idx, name) in [
+        "mihomo.pid",
+        "firefox.pid",
+        "antigravity.pid",
+        "langpack.pid",
+    ]
+    .iter()
+    .enumerate()
+    {
+        if state_dir.join(name).is_file() {
+            mask |= 1u8 << idx;
+        }
+    }
+    mask
+}
+
 pub struct Backend {
     pub root: PathBuf,
     client: Mutex<(u64, u64, Client)>,
+    settings_cache: Mutex<Option<EffectiveSettingsCache>>,
 }
 
 fn hidden_command(executable: &Path) -> Command {
@@ -160,32 +194,52 @@ impl Backend {
                 monitor.request_timeout_ms,
                 client,
             )),
+            settings_cache: Mutex::new(None),
         })
     }
 
     fn effective_settings(&self) -> Result<Settings, String> {
+        let config_stamp = file_stamp(&self.root.join("config.toml"));
+        let runtime_stamp = file_stamp(&self.root.join(".local/runtime-settings.json"));
+        if let Ok(guard) = self.settings_cache.lock()
+            && let Some(cached) = guard.as_ref()
+            && cached.config_stamp == config_stamp
+            && cached.runtime_stamp == runtime_stamp
+            && compute_pid_mask(&cached.state_dir) == cached.pid_mask
+        {
+            return Ok(cached.settings.clone());
+        }
+
         let requested = ag_settings::load(&self.root);
         let mut runtime = ag_settings::runtime_settings(&self.root)
             .map_err(|e| format!("{}（{} · {}）", e.message, e.code, e.field))?
             .settings;
         let state =
             ag_settings::owned_path(&self.root, &runtime.paths.state).map_err(|e| e.message)?;
-        let recorded = [
-            "mihomo.pid",
-            "firefox.pid",
-            "antigravity.pid",
-            "langpack.pid",
-        ]
-        .iter()
-        .any(|p| state.join(p).is_file());
-        if let Ok(current) = requested {
+        let pid_mask = compute_pid_mask(&state);
+        let recorded = pid_mask != 0;
+        let resolved = if let Ok(current) = requested {
             if !recorded {
-                return Ok(current.settings);
+                current.settings
+            } else {
+                runtime.monitor = current.settings.monitor;
+                runtime.lifecycle = current.settings.lifecycle;
+                runtime
             }
-            runtime.monitor = current.settings.monitor;
-            runtime.lifecycle = current.settings.lifecycle;
+        } else {
+            runtime
+        };
+
+        if let Ok(mut guard) = self.settings_cache.lock() {
+            *guard = Some(EffectiveSettingsCache {
+                config_stamp,
+                runtime_stamp,
+                pid_mask,
+                state_dir: state,
+                settings: resolved.clone(),
+            });
         }
-        Ok(runtime)
+        Ok(resolved)
     }
 
     fn poll_interval(&self, status: bool) -> Duration {
@@ -441,9 +495,9 @@ fn localize_error(message: &str) -> String {
     }
 }
 
-pub fn spawn_worker(root: PathBuf) -> (Sender<Action>, Receiver<Event>) {
+pub fn spawn_worker(root: PathBuf) -> (Sender<Action>, crate::async_runtime::EventReceiver<Event>) {
     let (commands, receiver) = mpsc::channel();
-    let (events, updates) = mpsc::channel();
+    let (events, updates) = crate::async_runtime::event_channel();
     thread::spawn(move || {
         let backend = match Backend::new(root) {
             Ok(backend) => backend,
@@ -552,6 +606,14 @@ mod settings_contract_tests {
     use super::*;
 
     #[test]
+    fn assert_gui_action_contract() {
+        assert_eq!(ACTIONS.len(), 67);
+        assert_eq!(ACTIONS[64], "DeleteUsageQuotaSnapshot");
+        assert_eq!(ACTIONS[65], "SaveUiPreferences");
+        assert_eq!(ACTIONS[66], "InitializeWorkspace");
+    }
+
+    #[test]
     fn native_rust_control_runs_without_scripts_and_supports_v06_proxy_and_hotspot_actions() {
         let directory = tempfile::tempdir().expect("temporary settings fixture");
         ag_settings::initialize(directory.path()).expect("valid isolated settings");
@@ -641,7 +703,7 @@ mod settings_contract_tests {
             assert_eq!(res["error"]["code"], expected_code);
         }
 
-        assert_eq!(ACTIONS.len(), 64);
+        assert_gui_action_contract();
         assert!(!ACTIONS.contains(&"RecordUsageQuotaSnapshot"));
         assert!(ACTIONS.contains(&"GetCliIntegration"));
         assert!(ACTIONS.contains(&"SetUsageSoloWindow"));
@@ -735,5 +797,34 @@ mod settings_contract_tests {
 
         fs::remove_file(&runtime_path).expect("remove corrupted snapshot");
         assert!(backend.effective_settings().is_ok());
+    }
+
+    #[test]
+    fn effective_settings_caches_when_files_unchanged_and_invalidates_on_change() {
+        let directory = tempfile::tempdir().expect("temporary settings fixture");
+        ag_settings::initialize(directory.path()).expect("valid isolated settings");
+        let backend = Backend::new(directory.path().to_path_buf()).expect("fixture backend");
+
+        let first = backend.effective_settings().expect("first load");
+        assert!(backend.settings_cache.lock().unwrap().is_some());
+        let second = backend.effective_settings().expect("cached load");
+        assert_eq!(first.proxy.app_port, second.proxy.app_port);
+
+        // Mutating config.toml invalidates cache immediately on next read.
+        let cfg_path = directory.path().join("config.toml");
+        let raw = fs::read_to_string(&cfg_path).expect("read config.toml");
+        let updated = raw.replace("app_port = 7991", "app_port = 17991");
+        let updated = if updated == raw {
+            raw.replace(
+                &format!("app_port = {}", first.proxy.app_port),
+                &format!("app_port = {}", first.proxy.app_port + 1000),
+            )
+        } else {
+            updated
+        };
+        assert_ne!(updated, raw, "fixture must modify app_port");
+        fs::write(&cfg_path, updated).expect("write updated config.toml");
+        let reloaded = backend.effective_settings().expect("reloaded settings");
+        assert_ne!(reloaded.proxy.app_port, first.proxy.app_port);
     }
 }

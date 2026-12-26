@@ -15,6 +15,7 @@ pub const CLI_OAUTH_TOKEN_LEGACY_REL: &str = ".gemini/antigravity-oauth-token-un
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ShimArgs {
     pub help: bool,
+    pub init: bool,
     pub check: bool,
     pub no_server: bool,
     pub auto_start_proxy: bool,
@@ -42,7 +43,7 @@ pub fn ignore_console_ctrl_signals() -> bool {
 }
 
 pub fn shim_usage() -> &'static str {
-    "Usage: ag-cli.exe [--ag-help] [--ag-root <dir>] [--ag-home <dir>] [--ag-no-server] [--ag-auto-start-proxy] [--ag-allow-browser] [--ag-check] [--] [agy args...]\n\
+    "Usage: ag-cli.exe [--ag-help] [--init | --ag-init] [--ag-root <dir>] [--ag-home <dir>] [--ag-no-server] [--ag-auto-start-proxy] [--ag-allow-browser] [--ag-check] [--] [agy args...]\n\
      Wrapper flags are parsed only before '--' or the first non-'--ag-*' argument.\n\
      All remaining arguments are forwarded verbatim to runtime/cli/agy.exe."
 }
@@ -57,6 +58,10 @@ pub fn parse_shim_args<I: IntoIterator<Item = String>>(
             parsed.forward_args.extend(iter);
             break;
         }
+        if arg == "--init" {
+            parsed.init = true;
+            continue;
+        }
         if !arg.starts_with("--ag-") {
             parsed.forward_args.push(arg);
             parsed.forward_args.extend(iter);
@@ -64,6 +69,7 @@ pub fn parse_shim_args<I: IntoIterator<Item = String>>(
         }
         match arg.as_str() {
             "--ag-help" => parsed.help = true,
+            "--ag-init" => parsed.init = true,
             "--ag-check" => parsed.check = true,
             "--ag-no-server" => parsed.no_server = true,
             "--ag-auto-start-proxy" => parsed.auto_start_proxy = true,
@@ -199,18 +205,25 @@ fn is_reparse_or_symlink(path: &Path) -> bool {
 
 fn lexical_absolute_home(explicit: &Path) -> Result<PathBuf> {
     let raw = explicit.to_string_lossy();
-    if raw.trim().is_empty() || raw.chars().any(char::is_control) {
+    if raw.trim().is_empty() {
         return Err(ConfigError::new(
             "PATH_INVALID",
             "portable.home_dir",
-            "指定的 --ag-home 路径无效。",
+            "指定的 --ag-home 路径不能为空。",
+        ));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(ConfigError::new(
+            "PATH_INVALID",
+            "portable.home_dir",
+            "指定的 --ag-home 路径包含不允许的控制字符。",
         ));
     }
     let abs = std::path::absolute(explicit).map_err(|_| {
         ConfigError::new(
             "PATH_INVALID",
             "portable.home_dir",
-            "指定的 --ag-home 路径无效。",
+            "无法解析指定的 --ag-home 绝对路径。",
         )
     })?;
     let mut normalized = PathBuf::new();
@@ -310,66 +323,36 @@ fn ensure_portable_dir_tree(root: Option<&Path>, home: &Path) -> Result<()> {
 }
 
 pub fn build_portable_env_vars(home: &Path, settings: &Settings) -> Vec<(String, String)> {
-    let home_str = home.to_string_lossy().into_owned();
-    let appdata = home
-        .join("AppData")
-        .join("Roaming")
-        .to_string_lossy()
-        .into_owned();
-    let localappdata = home
-        .join("AppData")
-        .join("Local")
-        .to_string_lossy()
-        .into_owned();
-    let desktop_host_dir = home
-        .join(".agy-desktop-host")
-        .to_string_lossy()
-        .into_owned();
-    let mut vars = vec![
-        ("USERPROFILE".into(), home_str.clone()),
-        ("HOME".into(), home_str),
-        ("APPDATA".into(), appdata),
-        ("LOCALAPPDATA".into(), localappdata),
-        ("AGY_DESKTOP_HOST_DIR".into(), desktop_host_dir),
-    ];
-    if settings.portable.force_file_token_storage {
-        vars.push(("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "true".into()));
+    crate::portable_shell::build_portable_env_vars(home, settings)
+}
+
+/// Non-blocking portable shell profile & allowlisted junction sync used by `ag-cli.exe` launch.
+/// Never hard-aborts CLI launch on unsupported profile encodings, corrupted sentinels, or
+/// optional junction errors; returns human-readable warnings instead.
+pub fn sync_portable_extras_nonfatal(
+    project_root: Option<&Path>,
+    home_abs: &Path,
+    settings: &Settings,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    match crate::portable_shell::sync_shell_host_home_profiles(
+        project_root,
+        home_abs,
+        settings.portable.restore_shell_host_home,
+    ) {
+        Ok(w) => warnings.extend(w),
+        Err(err) => warnings.push(format!("[{}] {}", err.code, err.message)),
     }
-    let host_profile = std::env::var_os("USERPROFILE")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    if settings.portable.preserve_dev_toolchains {
-        if let Some(cargo) = std::env::var_os("CARGO_HOME").filter(|v| !v.is_empty()) {
-            vars.push(("CARGO_HOME".into(), cargo.to_string_lossy().into_owned()));
-        } else if let Some(ref hp) = host_profile {
-            vars.push((
-                "CARGO_HOME".into(),
-                hp.join(".cargo").to_string_lossy().into_owned(),
-            ));
-        }
-        if let Some(rustup) = std::env::var_os("RUSTUP_HOME").filter(|v| !v.is_empty()) {
-            vars.push(("RUSTUP_HOME".into(), rustup.to_string_lossy().into_owned()));
-        } else if let Some(ref hp) = host_profile {
-            vars.push((
-                "RUSTUP_HOME".into(),
-                hp.join(".rustup").to_string_lossy().into_owned(),
-            ));
-        }
+    match crate::portable_shell::sync_host_dir_links(
+        project_root,
+        home_abs,
+        &settings.portable.host_dir_links,
+        None,
+    ) {
+        Ok(w) => warnings.extend(w),
+        Err(err) => warnings.push(format!("[{}] {}", err.code, err.message)),
     }
-    if settings.portable.inherit_git_config {
-        if let Some(cfg) = std::env::var_os("GIT_CONFIG_GLOBAL").filter(|v| !v.is_empty()) {
-            vars.push((
-                "GIT_CONFIG_GLOBAL".into(),
-                cfg.to_string_lossy().into_owned(),
-            ));
-        } else if let Some(ref hp) = host_profile {
-            vars.push((
-                "GIT_CONFIG_GLOBAL".into(),
-                hp.join(".gitconfig").to_string_lossy().into_owned(),
-            ));
-        }
-    }
-    vars
+    warnings
 }
 
 pub fn build_proxy_env_vars(app_port: u16) -> Vec<(String, String)> {
@@ -399,6 +382,7 @@ pub struct PreparedCliLaunch {
     pub cli_force_auth_code: bool,
     pub cli_token_file_present: bool,
     pub auth_action: CliAuthAction,
+    pub warnings: Vec<String>,
 }
 
 fn flag_takes_value(flag: &str) -> bool {
@@ -636,13 +620,20 @@ pub fn prepare_cli_launch_with_options(
     }
 
     let mut env_vars = build_proxy_env_vars(app_port);
+    let mut warnings = Vec::new();
     let portable_home = if let Some(home_abs) = explicit_home_abs {
         ensure_portable_dir_tree(None, &home_abs)?;
+        warnings.extend(sync_portable_extras_nonfatal(None, &home_abs, &settings));
         env_vars.extend(build_portable_env_vars(&home_abs, &settings));
         Some(home_abs)
     } else if settings.portable.enabled {
         let home_abs = owned_path(&root_abs, &settings.portable.home_dir)?;
         ensure_portable_dir_tree(Some(&root_abs), &home_abs)?;
+        warnings.extend(sync_portable_extras_nonfatal(
+            Some(&root_abs),
+            &home_abs,
+            &settings,
+        ));
         env_vars.extend(build_portable_env_vars(&home_abs, &settings));
         Some(home_abs)
     } else {
@@ -680,6 +671,7 @@ pub fn prepare_cli_launch_with_options(
         cli_force_auth_code: settings.portable.cli_force_auth_code,
         cli_token_file_present,
         auth_action,
+        warnings,
     })
 }
 
@@ -729,10 +721,20 @@ pub fn check_cli_environment(root: &Path, home_override: Option<&Path>) -> Value
                 None,
                 Some((
                     "PATH_REPARSE",
-                    "指定的 --ag-home 或其父目录不能是符号链接或重解析点。",
+                    "指定的 --ag-home 或其父目录不能是符号链接或重解析点。".to_string(),
                 )),
             ),
-            Err(_) => (None, Some(("PATH_INVALID", "指定的 --ag-home 路径无效。"))),
+            Err(err) => (
+                None,
+                Some((
+                    "PATH_INVALID",
+                    if err.message.trim().is_empty() {
+                        "指定的 --ag-home 路径无效。".to_string()
+                    } else {
+                        err.message
+                    },
+                )),
+            ),
         }
     } else if settings.portable.enabled {
         (
@@ -753,10 +755,14 @@ pub fn check_cli_environment(root: &Path, home_override: Option<&Path>) -> Value
         (
             false,
             Some("QUOTA_CLI_MISSING"),
-            Some("未找到 runtime/cli/agy.exe。"),
+            Some("未找到 runtime/cli/agy.exe。".to_string()),
         )
     } else if !proxy_running {
-        (false, Some("PROXY_REQUIRED"), Some("专用代理核心未运行。"))
+        (
+            false,
+            Some("PROXY_REQUIRED"),
+            Some("专用代理核心未运行。".to_string()),
+        )
     } else {
         (true, None, None)
     };

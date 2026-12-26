@@ -265,6 +265,9 @@ fn parse_https_host_and_port(authority: &str) -> Option<&str> {
         let remainder = &after_open[close_idx + 1..];
         if !remainder.is_empty() {
             let port_str = remainder.strip_prefix(':')?;
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
             let port: u16 = port_str.parse().ok()?;
             if port == 0 {
                 return None;
@@ -277,7 +280,10 @@ fn parse_https_host_and_port(authority: &str) -> Option<&str> {
         }
         match authority.split_once(':') {
             Some((host, port_str)) => {
-                if host.is_empty() || port_str.contains(':') {
+                if host.is_empty()
+                    || port_str.is_empty()
+                    || !port_str.bytes().all(|b| b.is_ascii_digit())
+                {
                     return None;
                 }
                 let port: u16 = port_str.parse().ok()?;
@@ -420,6 +426,8 @@ mod tests {
         assert!(validate_external_https_url("https://example.com:abc/a").is_err());
         assert!(validate_external_https_url("https://[::1/a").is_err());
         assert!(validate_external_https_url("https://[::1]:0/a").is_err());
+        assert!(validate_external_https_url("https://example.com:+443/a").is_err());
+        assert!(validate_external_https_url("https://[::1]:+8443/a").is_err());
         assert_eq!(
             validate_external_https_url("https://[::1]:8443/a").unwrap(),
             "https://[::1]:8443/a"

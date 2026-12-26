@@ -39,7 +39,7 @@ pub struct ControlResponse {
     pub error: Option<ConfigError>,
     pub status: Option<Value>,
 }
-pub const ACTIONS: [&str; 64] = [
+pub const ACTIONS: [&str; 67] = [
     "Status",
     "StartApp",
     "StopApp",
@@ -104,7 +104,54 @@ pub const ACTIONS: [&str; 64] = [
     "ImportRuntimeComponent",
     "VerifyRuntimeComponents",
     "GetCliIntegration",
+    "DeleteUsageQuotaSnapshot",
+    "SaveUiPreferences",
+    "InitializeWorkspace",
 ];
+
+#[cfg(windows)]
+fn is_lightweight_action(action: &str) -> bool {
+    matches!(
+        action,
+        "GetSettings"
+            | "ValidateSettings"
+            | "GetIntegrity"
+            | "ListProfiles"
+            | "ListProxyProfiles"
+            | "InspectProxyProfile"
+            | "GetHotspot"
+            | "GetUsageDashboard"
+            | "GetUsageSession"
+            | "GetUsageOverlay"
+            | "GetUsageLedger"
+            | "ExportUsage"
+            | "GetUpdateState"
+            | "CheckAppUpdate"
+            | "GetRuntimeComponents"
+            | "VerifyRuntimeComponents"
+            | "GetCliIntegration"
+            | "RebuildUsageIndex"
+            | "SetUsageActiveAccount"
+            | "SaveUsageAccount"
+            | "DeleteUsageAccount"
+            | "AssignUsageSessionAccount"
+            | "SaveUsagePricing"
+            | "ProbeUsageQuotaCli"
+            | "BindUsageCurrentAccount"
+            | "AssignUsageStepsAccount"
+            | "BatchAssignUsageAccount"
+            | "SaveUsageSessionAnnotation"
+            | "RestoreUsageSessionAttribution"
+            | "ResetUsageLedger"
+            | "SetUsageQuotaSoloClaimed"
+            | "SetUsageSoloWindow"
+            | "RunAutoUsageQuotaProbe"
+            | "DeleteUsageQuotaSnapshot"
+            | "DismissUpdateVersion"
+            | "SaveUiPreferences"
+            | "InitializeWorkspace"
+    )
+}
 
 pub fn execute_action(root: &Path, action: &str, payload: Value) -> ControlResponse {
     #[cfg(windows)]
@@ -138,6 +185,29 @@ fn execute_native(root: &Path, action: &str, payload: Value) -> ControlResponse 
                 "action",
                 "不支持的控制动作。",
             ));
+        }
+        if action == "InitializeWorkspace" {
+            let opts: crate::workspace_init::InitWorkspaceOptions = if payload.is_null() {
+                crate::workspace_init::InitWorkspaceOptions::default()
+            } else {
+                serde_json::from_value(payload).map_err(|_| {
+                    ConfigError::new(
+                        "CONFIG_INVALID",
+                        "payload",
+                        "InitializeWorkspace 参数格式无效或包含未知字段。",
+                    )
+                })?
+            };
+            let report = crate::workspace_init::initialize_workspace(root, opts)?;
+            return Ok(ControlResponse {
+                ok: true,
+                message: "工作区已初始化并校验内嵌运行脚本。".into(),
+                data: Some(serde_json::to_value(report).map_err(|_| {
+                    ConfigError::new("CONTROL_SERIALIZE", "report", "无法序列化初始化结果。")
+                })?),
+                error: None,
+                status: None,
+            });
         }
         let readonly = [
             "Status",
@@ -184,7 +254,11 @@ fn execute_native(root: &Path, action: &str, payload: Value) -> ControlResponse 
             message: error.message.clone(),
             data: None,
             error: Some(error),
-            status: Context::new(root).and_then(|context| context.status()).ok(),
+            status: if is_lightweight_action(action) {
+                None
+            } else {
+                Context::new(root).and_then(|context| context.status()).ok()
+            },
         },
     }
 }
@@ -195,23 +269,49 @@ fn finish_action(
     mut outcome: crate::Result<(String, Option<Value>)>,
     readonly: bool,
 ) -> ControlResponse {
-    let refreshed = match runtime::Context::new(&context.root).map(|mut fresh| {
-        fresh.hotspot_system = context.hotspot_system.clone();
-        fresh
-    }) {
-        Ok(mut fresh) => {
-            fresh.warnings.append(&mut context.warnings);
-            *context = fresh;
-            true
-        }
-        Err(error) => {
-            if readonly && outcome.is_ok() {
-                outcome = Err(error.clone());
+    if action != "Status" && is_lightweight_action(action) {
+        let status = (!context.warnings.is_empty())
+            .then(|| serde_json::json!({"warnings": context.warnings}));
+        return match outcome {
+            Ok((message, data)) => ControlResponse {
+                ok: true,
+                message,
+                data,
+                error: None,
+                status,
+            },
+            Err(error) => ControlResponse {
+                ok: false,
+                message: error.message.clone(),
+                data: None,
+                error: Some(error),
+                status,
+            },
+        };
+    }
+    let refreshed = if action == "Status" {
+        false
+    } else {
+        match runtime::Context::new(&context.root).map(|mut fresh| {
+            fresh.hotspot_system = context.hotspot_system.clone();
+            fresh
+        }) {
+            Ok(mut fresh) => {
+                fresh.warnings.append(&mut context.warnings);
+                *context = fresh;
+                true
             }
-            context.warn_on_error("STATUS_REFRESH_FAILED", Err(error));
-            false
+            Err(error) => {
+                if readonly && outcome.is_ok() {
+                    outcome = Err(error.clone());
+                }
+                context.warn_on_error("STATUS_REFRESH_FAILED", Err(error));
+                false
+            }
         }
     };
+    let cached_processes = context.readonly_processes();
+    let mut profile_refresh_err = None;
     if let Ok((_, data)) = &mut outcome {
         if action == "UpdateSettings" && refreshed {
             *data = Some(serde_json::json!({"pending_restart":context.pending_restart}));
@@ -226,22 +326,34 @@ fn finish_action(
         .contains(&action)
             && refreshed
         {
-            match crate::win32::processes() {
-                Ok(processes) => *data = Some(context.profile_list(&processes)),
-                Err(error) => context.warn_on_error("PROFILE_REFRESH_FAILED", Err(error)),
+            match &cached_processes {
+                Ok(processes) => *data = Some(context.profile_list(processes)),
+                Err(error) => profile_refresh_err = Some(error.clone()),
             }
         }
     }
-    let status = match context.status() {
-        Ok(status) => Some(status),
+    let status = match &cached_processes {
+        Ok(processes) => match context.status_with_processes(processes) {
+            Ok(status) => Some(status),
+            Err(error) => {
+                if readonly && outcome.is_ok() {
+                    outcome = Err(error.clone());
+                }
+                context.warn_on_error("STATUS_REFRESH_FAILED", Err(error));
+                Some(serde_json::json!({"warnings":context.warnings}))
+            }
+        },
         Err(error) => {
             if readonly && outcome.is_ok() {
                 outcome = Err(error.clone());
             }
-            context.warn_on_error("STATUS_REFRESH_FAILED", Err(error));
+            context.warn_on_error("STATUS_REFRESH_FAILED", Err(error.clone()));
             Some(serde_json::json!({"warnings":context.warnings}))
         }
     };
+    if let Some(error) = profile_refresh_err {
+        context.warn_on_error("PROFILE_REFRESH_FAILED", Err(error));
+    }
     match outcome {
         Ok((message, data)) => ControlResponse {
             ok: true,
@@ -596,6 +708,7 @@ fn dispatch(
         "ResetUsageLedger",
         "SetUsageQuotaSoloClaimed",
         "SetUsageSoloWindow",
+        "DeleteUsageQuotaSnapshot",
     ]
     .contains(&action)
     {
@@ -760,6 +873,11 @@ fn dispatch(
             data = Some(context.set_usage_quota_solo_claimed(&p.snapshot_id, p.solo_claimed)?);
             "额度快照独用标定标记已更新。"
         }
+        "DeleteUsageQuotaSnapshot" => {
+            let p: Id = payload(request)?;
+            data = Some(context.delete_usage_quota_snapshot(&p.id)?);
+            "已删除指定的额度快照。"
+        }
         "SetUsageSoloWindow" => {
             let p: SetUsageSoloWindowPayload = payload(request)?;
             data = Some(
@@ -852,6 +970,18 @@ fn dispatch(
             context.set_route(&p.first_hop, &p.second_hop)?;
             "路线已保存；没有自动更换出口。"
         }
+        "SaveUiPreferences" => {
+            let patch = crate::ui_prefs::parse_ui_preferences_patch(request)?;
+            context.assert_settings(true)?;
+            let (ui, revision) = crate::ui_prefs::save_ui_preferences(&context.root, patch)?;
+            context.effective.ui = ui.clone();
+            data = Some(json!({
+                "ui": ui,
+                "revision": revision,
+                "pending_restart": context.pending_restart,
+            }));
+            "界面偏好已原子保存。"
+        }
         "UpdateSettings" => {
             let p: Update = payload(request)?;
             context.assert_settings(true)?;
@@ -865,6 +995,51 @@ fn dispatch(
             if let Ok(loaded) = crate::load(&context.root) {
                 context.effective.modules = loaded.settings.modules;
                 context.effective.usage = loaded.settings.usage;
+                context.effective.ui = loaded.settings.ui;
+                context.effective.portable.restore_shell_host_home =
+                    loaded.settings.portable.restore_shell_host_home;
+                context.effective.portable.host_dir_links = loaded.settings.portable.host_dir_links;
+                if p.key.starts_with("portable.")
+                    && context.effective.portable.enabled
+                    && let Ok(Some(home)) = context.portable_home_dir()
+                    && home.is_dir()
+                {
+                    match crate::portable_shell::sync_shell_host_home_profiles(
+                        Some(&context.root),
+                        &home,
+                        context.effective.portable.restore_shell_host_home,
+                    ) {
+                        Ok(warns) => {
+                            for w in warns {
+                                context.warnings.push(json!({
+                                    "code": "PORTABLE_SHELL_SYNC_WARN",
+                                    "message": w,
+                                }));
+                            }
+                        }
+                        Err(err) => {
+                            context.warn_on_error("PORTABLE_SHELL_SYNC_FAILED", Err(err));
+                        }
+                    }
+                    match crate::portable_shell::sync_host_dir_links(
+                        Some(&context.root),
+                        &home,
+                        &context.effective.portable.host_dir_links,
+                        None,
+                    ) {
+                        Ok(warns) => {
+                            for w in warns {
+                                context.warnings.push(json!({
+                                    "code": "PORTABLE_LINK_SKIPPED",
+                                    "message": w,
+                                }));
+                            }
+                        }
+                        Err(err) => {
+                            context.warn_on_error("PORTABLE_LINK_SYNC_FAILED", Err(err));
+                        }
+                    }
+                }
                 let sync = context.sync_langpack_runtime_if_present();
                 context.warn_on_error("LANGPACK_SYNC_FAILED", sync);
             }
@@ -964,7 +1139,8 @@ fn dispatch(
                 }
                 "ListProfiles" => {
                     context.assert_settings(true)?;
-                    data = Some(context.profile_list(&crate::win32::processes()?));
+                    let processes = context.readonly_processes()?;
+                    data = Some(context.profile_list(&processes));
                     "配置目录状态已读取。"
                 }
                 "StartProxy" => {
@@ -982,9 +1158,7 @@ fn dispatch(
                         context.assert_firefox_module_enabled()?;
                         context.assert_selected_profile()?;
                     }
-                    let existing = context
-                        .recorded(runtime::Kind::Core, &crate::win32::processes()?)
-                        .is_some();
+                    let existing = context.recorded_by_pid(runtime::Kind::Core).is_some();
                     context.start_proxy()?;
                     let result = if action == "StartApp" {
                         context.start_app()
@@ -993,7 +1167,7 @@ fn dispatch(
                     };
                     if result.is_err() && !existing {
                         let cleanup = (|| {
-                            let processes = crate::win32::processes()?;
+                            let processes = context.project_processes()?;
                             if context.all_app(&processes).is_empty()
                                 && context.all_firefox(&processes).is_empty()
                             {
@@ -1172,5 +1346,65 @@ mod regression_tests {
                 .iter()
                 .any(|row| row["code"] == "STATUS_REFRESH_FAILED")
         );
+    }
+
+    #[test]
+    fn b08_lightweight_actions_skip_full_status_while_preserving_warnings_and_lifecycle_status() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        crate::initialize(root).unwrap();
+
+        for action in [
+            "GetSettings",
+            "GetUsageLedger",
+            "GetCliIntegration",
+            "RunAutoUsageQuotaProbe",
+        ] {
+            let resp = execute_action(root, action, json!({}));
+            assert!(resp.ok, "{action}: {:?}", resp.error);
+            assert!(
+                resp.status.is_none(),
+                "{action} must skip full status rebuild when no warnings exist"
+            );
+        }
+
+        let missing_del = execute_action(
+            root,
+            "DeleteUsageQuotaSnapshot",
+            json!({"id": "nonexistent"}),
+        );
+        assert!(!missing_del.ok);
+        assert_eq!(missing_del.error.unwrap().code, "USAGE_SNAPSHOT_NOT_FOUND");
+        assert!(missing_del.status.is_none());
+
+        // When a lightweight action records a warning, status carries only {"warnings": [...]}.
+        let mut context = runtime::Context::new(root).unwrap();
+        context.warn_on_error(
+            "USAGE_CLAIM_DEFERRED",
+            Err(ConfigError::new("DEFERRED", "usage", "deferred")),
+        );
+        let warned = finish_action(
+            &mut context,
+            "GetUsageLedger",
+            Ok(("ok".into(), Some(json!({})))),
+            true,
+        );
+        let st = warned.status.unwrap();
+        let obj = st.as_object().unwrap();
+        assert_eq!(obj.len(), 1);
+        assert_eq!(obj["warnings"][0]["code"], "USAGE_CLAIM_DEFERRED");
+
+        // Status and lifecycle/settings mutations still return full status snapshots.
+        let status_resp = execute_action(root, "Status", json!({}));
+        assert!(status_resp.ok);
+        assert!(status_resp.status.unwrap().get("proxy_running").is_some());
+
+        let update_resp = execute_action(
+            root,
+            "UpdateSettings",
+            json!({"key": "monitor.status_interval_ms", "value": 2500}),
+        );
+        assert!(update_resp.ok);
+        assert!(update_resp.status.unwrap().get("proxy_running").is_some());
     }
 }

@@ -118,7 +118,7 @@ impl Context {
             .selected_profile()
             .cloned()
             .ok_or_else(|| ConfigError::new("PROFILE_MISSING", "id", "所选配置目录不存在。"))?;
-        let processes = win32::processes()?;
+        let processes = self.project_processes()?;
         if let Some(existing) = self.recorded(Kind::Firefox, &processes) {
             if argument(&existing.args, "-profile")
                 .is_some_and(|path| win32::same_path(Path::new(path), Path::new(&profile.path)))
@@ -165,7 +165,7 @@ impl Context {
         let deadline =
             Instant::now() + Duration::from_millis(self.effective.lifecycle.start_timeout_ms);
         loop {
-            let current = win32::processes()?;
+            let current = self.project_processes()?;
             let candidate = self.all_firefox(&current).into_iter().find(|p| {
                 p.creation_ticks >= spawned.creation_ticks
                     && !processes.iter().any(|old| old.same_identity(p))
@@ -196,7 +196,7 @@ impl Context {
         self.stop_firefox_unchecked()
     }
     pub(super) fn stop_firefox_unchecked(&self) -> Result<()> {
-        let processes = win32::processes()?;
+        let processes = self.project_processes()?;
         let Some(process) = self.recorded(Kind::Firefox, &processes) else {
             if !self.all_firefox(&processes).is_empty() {
                 return Err(ConfigError::new(
@@ -219,7 +219,7 @@ impl Context {
             ));
         }
         for _ in 0..self.effective.lifecycle.retries {
-            if self.all_firefox(&win32::processes()?).is_empty() {
+            if self.all_firefox(&self.project_processes()?).is_empty() {
                 return self.clear_identity(Kind::Firefox);
             }
             thread::sleep(Duration::from_millis(
