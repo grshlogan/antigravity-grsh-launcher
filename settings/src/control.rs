@@ -187,8 +187,17 @@ fn execute_native(root: &Path, action: &str, payload: Value) -> ControlResponse 
             ));
         }
         if action == "InitializeWorkspace" {
-            let opts: crate::workspace_init::InitWorkspaceOptions =
-                serde_json::from_value(payload).unwrap_or_default();
+            let opts: crate::workspace_init::InitWorkspaceOptions = if payload.is_null() {
+                crate::workspace_init::InitWorkspaceOptions::default()
+            } else {
+                serde_json::from_value(payload).map_err(|_| {
+                    ConfigError::new(
+                        "CONFIG_INVALID",
+                        "payload",
+                        "InitializeWorkspace 参数格式无效或包含未知字段。",
+                    )
+                })?
+            };
             let report = crate::workspace_init::initialize_workspace(root, opts)?;
             return Ok(ControlResponse {
                 ok: true,
@@ -963,6 +972,7 @@ fn dispatch(
         }
         "SaveUiPreferences" => {
             let patch = crate::ui_prefs::parse_ui_preferences_patch(request)?;
+            context.assert_settings(true)?;
             let (ui, revision) = crate::ui_prefs::save_ui_preferences(&context.root, patch)?;
             context.effective.ui = ui.clone();
             data = Some(json!({
@@ -994,12 +1004,23 @@ fn dispatch(
                     && let Ok(Some(home)) = context.portable_home_dir()
                     && home.is_dir()
                 {
-                    let sync_shell = crate::portable_shell::sync_shell_host_home_profiles(
+                    match crate::portable_shell::sync_shell_host_home_profiles(
                         Some(&context.root),
                         &home,
                         context.effective.portable.restore_shell_host_home,
-                    );
-                    context.warn_on_error("PORTABLE_SHELL_SYNC_FAILED", sync_shell);
+                    ) {
+                        Ok(warns) => {
+                            for w in warns {
+                                context.warnings.push(json!({
+                                    "code": "PORTABLE_SHELL_SYNC_WARN",
+                                    "message": w,
+                                }));
+                            }
+                        }
+                        Err(err) => {
+                            context.warn_on_error("PORTABLE_SHELL_SYNC_FAILED", Err(err));
+                        }
+                    }
                     match crate::portable_shell::sync_host_dir_links(
                         Some(&context.root),
                         &home,

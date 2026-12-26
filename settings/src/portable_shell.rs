@@ -40,20 +40,27 @@ pub struct HostEnvSnapshot {
 
 impl HostEnvSnapshot {
     pub fn from_process() -> Self {
-        let non_empty_path = |key: &str| {
-            std::env::var_os(key)
-                .filter(|v| !v.is_empty())
+        Self::from_lookup(|key| std::env::var_os(key))
+    }
+
+    pub fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<std::ffi::OsString>,
+    {
+        let non_empty_path = |keys: &[&str]| {
+            keys.iter()
+                .find_map(|k| lookup(k).filter(|v| !v.is_empty()))
                 .map(PathBuf::from)
         };
         let non_empty_str = |key: &str| {
-            std::env::var_os(key)
+            lookup(key)
                 .filter(|v| !v.is_empty())
                 .map(|v| v.to_string_lossy().into_owned())
         };
         Self {
-            userprofile: non_empty_path("USERPROFILE"),
-            appdata: non_empty_path("APPDATA"),
-            localappdata: non_empty_path("LOCALAPPDATA"),
+            userprofile: non_empty_path(&["AG_HOST_USERPROFILE", "USERPROFILE"]),
+            appdata: non_empty_path(&["AG_HOST_APPDATA", "APPDATA"]),
+            localappdata: non_empty_path(&["AG_HOST_LOCALAPPDATA", "LOCALAPPDATA"]),
             cargo_home: non_empty_str("CARGO_HOME"),
             rustup_home: non_empty_str("RUSTUP_HOME"),
             npm_config_userconfig: non_empty_str("NPM_CONFIG_USERCONFIG"),
@@ -185,26 +192,128 @@ if ($env:AG_HOST_USERPROFILE) {{\n\
     )
 }
 
-fn bash_restore_block() -> String {
+pub fn bash_restore_block() -> String {
     format!(
         "{SHELL_SENTINEL_START}\n\
 if [ -n \"${{AG_HOST_USERPROFILE:-}}\" ]; then\n\
-  USERPROFILE=\"$AG_HOST_USERPROFILE\"\n\
-  export USERPROFILE\n\
+  export USERPROFILE=\"$AG_HOST_USERPROFILE\"\n\
   if command -v cygpath >/dev/null 2>&1; then\n\
-    HOME=\"$(cygpath -u \"$AG_HOST_USERPROFILE\")\"\n\
+    export HOME=\"$(cygpath -u \"$AG_HOST_USERPROFILE\")\"\n\
   else\n\
-    HOME=\"$(printf '%s' \"$AG_HOST_USERPROFILE\" | sed -E 's#^([A-Za-z]):\\\\#/'\\L\\1'/#' -e 's#\\\\#/#g')\"\n\
+    _ag_p=\"${{AG_HOST_USERPROFILE//\\\\//}}\"\n\
+    case \"$_ag_p\" in\n\
+      [A-Za-z]:/*)\n\
+        _ag_d=\"${{_ag_p%%:*}}\"\n\
+        _ag_d=\"${{_ag_d,,}}\"\n\
+        _ag_rest=\"${{_ag_p#?:/}}\"\n\
+        if [ -n \"$_ag_rest\" ]; then\n\
+          export HOME=\"/${{_ag_d}}/${{_ag_rest}}\"\n\
+        else\n\
+          export HOME=\"/${{_ag_d}}\"\n\
+        fi\n\
+        ;;\n\
+      [A-Za-z]:)\n\
+        _ag_d=\"${{_ag_p%%:*}}\"\n\
+        _ag_d=\"${{_ag_d,,}}\"\n\
+        export HOME=\"/${{_ag_d}}\"\n\
+        ;;\n\
+      *)\n\
+        export HOME=\"$_ag_p\"\n\
+        ;;\n\
+    esac\n\
+    unset _ag_p _ag_d _ag_rest\n\
   fi\n\
-  export HOME\n\
-  [ -n \"${{AG_HOST_APPDATA:-}}\" ] && APPDATA=\"$AG_HOST_APPDATA\" && export APPDATA\n\
-  [ -n \"${{AG_HOST_LOCALAPPDATA:-}}\" ] && LOCALAPPDATA=\"$AG_HOST_LOCALAPPDATA\" && export LOCALAPPDATA\n\
 fi\n\
+if [ -n \"${{AG_HOST_APPDATA:-}}\" ]; then export APPDATA=\"$AG_HOST_APPDATA\"; fi\n\
+if [ -n \"${{AG_HOST_LOCALAPPDATA:-}}\" ]; then export LOCALAPPDATA=\"$AG_HOST_LOCALAPPDATA\"; fi\n\
 {SHELL_SENTINEL_END}\n"
     )
 }
 
-fn strip_sentinel_block(existing: &str) -> String {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProfileEncoding {
+    Utf8,
+    Utf8Bom,
+    Utf16LeBom,
+}
+
+fn read_profile_text(path: &Path) -> std::result::Result<(String, ProfileEncoding), String> {
+    let bytes = fs::read(path).map_err(|_| "无法读取配置文件字节内容".to_string())?;
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let rest = &bytes[2..];
+        if !rest.len().is_multiple_of(2) {
+            return Err("UTF-16LE 字节长度非法".to_string());
+        }
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let text = String::from_utf16(&units).map_err(|_| "UTF-16LE 代理对无效".to_string())?;
+        return Ok((text, ProfileEncoding::Utf16LeBom));
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        return Err("暂不支持 UTF-16BE 编码的 Shell 配置文件".to_string());
+    }
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        let text = std::str::from_utf8(&bytes[3..])
+            .map_err(|_| "UTF-8 BOM 文件包含无效 UTF-8 字节".to_string())?;
+        return Ok((text.to_string(), ProfileEncoding::Utf8Bom));
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| "检测到非 UTF-8 编码（如 GBK/二进制），已拒绝覆盖".to_string())?;
+    Ok((text.to_string(), ProfileEncoding::Utf8))
+}
+
+fn encode_profile_text(text: &str, encoding: ProfileEncoding) -> Vec<u8> {
+    match encoding {
+        ProfileEncoding::Utf8 => text.as_bytes().to_vec(),
+        ProfileEncoding::Utf8Bom => {
+            let mut out = Vec::with_capacity(3 + text.len());
+            out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+            out.extend_from_slice(text.as_bytes());
+            out
+        }
+        ProfileEncoding::Utf16LeBom => {
+            let mut out = Vec::with_capacity(2 + text.len() * 2);
+            out.extend_from_slice(&[0xFF, 0xFE]);
+            for unit in text.encode_utf16() {
+                out.extend_from_slice(&unit.to_le_bytes());
+            }
+            out
+        }
+    }
+}
+
+fn validate_sentinels(existing: &str) -> std::result::Result<bool, &'static str> {
+    let mut in_block = false;
+    let mut found_block = false;
+    for line in existing.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed == SHELL_SENTINEL_START {
+            if in_block {
+                return Err("检测到嵌套或未闭合的哨兵起始标记");
+            }
+            in_block = true;
+            found_block = true;
+        } else if trimmed == SHELL_SENTINEL_END {
+            if !in_block {
+                return Err("检测到缺少起始标记的哨兵结束标记");
+            }
+            in_block = false;
+        } else if trimmed.contains(SHELL_SENTINEL_START) || trimmed.contains(SHELL_SENTINEL_END) {
+            return Err("检测到损坏的哨兵标记行");
+        }
+    }
+    if in_block {
+        return Err("检测到缺少结束标记的哨兵区块");
+    }
+    Ok(found_block)
+}
+
+fn strip_sentinel_block(existing: &str) -> std::result::Result<String, &'static str> {
+    validate_sentinels(existing)?;
     let mut out = Vec::new();
     let mut skipping = false;
     for line in existing.lines() {
@@ -222,24 +331,24 @@ fn strip_sentinel_block(existing: &str) -> String {
         out.push(trimmed);
     }
     if out.is_empty() {
-        String::new()
+        Ok(String::new())
     } else {
         let joined = out.join("\n");
         let trimmed = joined.trim_matches('\n');
         if trimmed.is_empty() {
-            String::new()
+            Ok(String::new())
         } else {
-            format!("{trimmed}\n")
+            Ok(format!("{trimmed}\n"))
         }
     }
 }
 
-fn upsert_sentinel_block(existing: &str, block: &str) -> String {
-    let base = strip_sentinel_block(existing);
+fn upsert_sentinel_block(existing: &str, block: &str) -> std::result::Result<String, &'static str> {
+    let base = strip_sentinel_block(existing)?;
     if base.is_empty() {
-        block.to_string()
+        Ok(block.to_string())
     } else {
-        format!("{base}\n{block}")
+        Ok(format!("{base}\n{block}"))
     }
 }
 
@@ -278,13 +387,14 @@ fn reject_reparse_chain(root: Option<&Path>, path: &Path) -> Result<()> {
 }
 
 /// Manages launcher-owned sentinel blocks inside `data/antigravity-home/` shell profiles.
-/// Preserves all user-authored lines; when `enabled == false`, removes only launcher blocks
-/// (and deletes the file only if nothing else remains).
+/// Preserves all user-authored lines and supported encodings (UTF-8, UTF-8 BOM, UTF-16LE BOM).
+/// Fails closed (leaving files untouched and returning warnings) on unreadable files, unsupported
+/// encodings, or malformed/truncated sentinel blocks.
 pub fn sync_shell_host_home_profiles(
     root: Option<&Path>,
     home: &Path,
     enabled: bool,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let ps_block = powershell_restore_block();
     let bash_block = bash_restore_block();
     let targets: [(&str, &str); 4] = [
@@ -294,6 +404,7 @@ pub fn sync_shell_host_home_profiles(
         (".bash_profile", &bash_block),
     ];
 
+    let mut warnings = Vec::new();
     for (rel, block) in targets {
         let path = home.join(rel);
         reject_reparse_chain(root, &path)?;
@@ -309,28 +420,77 @@ pub fn sync_shell_host_home_profiles(
                 })?;
                 reject_reparse_chain(root, parent)?;
             }
-            let existing = if path.is_file() {
-                fs::read_to_string(&path).unwrap_or_default()
+            let (existing, encoding) = if path.is_file() {
+                match read_profile_text(&path) {
+                    Ok(v) => v,
+                    Err(reason) => {
+                        warnings.push(format!("已跳过便携 Shell 配置 {rel}：{reason}。"));
+                        continue;
+                    }
+                }
             } else {
-                String::new()
+                (String::new(), ProfileEncoding::Utf8)
             };
-            let next = upsert_sentinel_block(&existing, block);
+            let next = match upsert_sentinel_block(&existing, block) {
+                Ok(v) => v,
+                Err(reason) => {
+                    warnings.push(format!(
+                        "已保留便携 Shell 配置 {rel} 原内容未改动：{reason}。"
+                    ));
+                    continue;
+                }
+            };
             if next != existing || !path.exists() {
-                atomic_write(&path, next.as_bytes())?;
+                let bytes = encode_profile_text(&next, encoding);
+                atomic_write(&path, &bytes)?;
             }
         } else if path.is_file() {
-            let existing = fs::read_to_string(&path).unwrap_or_default();
-            if existing.contains(SHELL_SENTINEL_START) {
-                let cleaned = strip_sentinel_block(&existing);
-                if cleaned.is_empty() {
-                    let _ = fs::remove_file(&path);
-                } else {
-                    atomic_write(&path, cleaned.as_bytes())?;
+            let (existing, encoding) = match read_profile_text(&path) {
+                Ok(v) => v,
+                Err(reason) => {
+                    warnings.push(format!("已跳过便携 Shell 配置清理 {rel}：{reason}。"));
+                    continue;
+                }
+            };
+            if existing.contains(SHELL_SENTINEL_START) || existing.contains(SHELL_SENTINEL_END) {
+                let has_block = match validate_sentinels(&existing) {
+                    Ok(v) => v,
+                    Err(reason) => {
+                        warnings.push(format!(
+                            "已保留便携 Shell 配置 {rel} 原内容未改动：{reason}。"
+                        ));
+                        continue;
+                    }
+                };
+                if has_block {
+                    let cleaned = match strip_sentinel_block(&existing) {
+                        Ok(v) => v,
+                        Err(reason) => {
+                            warnings.push(format!(
+                                "已保留便携 Shell 配置 {rel} 原内容未改动：{reason}。"
+                            ));
+                            continue;
+                        }
+                    };
+                    if cleaned.trim().is_empty() {
+                        let _ = fs::remove_file(&path);
+                    } else {
+                        let bytes = encode_profile_text(&cleaned, encoding);
+                        atomic_write(&path, &bytes)?;
+                    }
                 }
             }
         }
     }
-    Ok(())
+    Ok(warnings)
+}
+
+fn is_reserved_windows_name(lower: &str) -> bool {
+    let stem = lower.split('.').next().unwrap_or("").trim_end();
+    matches!(stem, "con" | "prn" | "aux" | "nul")
+        || (stem.len() == 4
+            && (stem.starts_with("com") || stem.starts_with("lpt"))
+            && (b'1'..=b'9').contains(&stem.as_bytes()[3]))
 }
 
 /// Validates `[portable].host_dir_links`: strictly single-segment relative directory names,
@@ -348,38 +508,60 @@ pub fn validate_host_dir_links(links: &[String]) -> Result<()> {
         if raw.is_empty()
             || raw.len() > 128
             || raw.trim() != raw
+            || raw.ends_with('.')
+            || raw.ends_with(' ')
             || raw == "."
             || raw == ".."
             || raw.chars().any(|c| {
-                c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                c.is_control()
+                    || matches!(
+                        c,
+                        '/' | '\\'
+                            | ':'
+                            | '*'
+                            | '?'
+                            | '"'
+                            | '<'
+                            | '>'
+                            | '|'
+                            | '&'
+                            | '%'
+                            | '^'
+                            | '!'
+                            | '('
+                            | ')'
+                            | ';'
+                            | '\''
+                            | '`'
+                            | '$'
+                    )
             })
         {
             return Err(ConfigError::new(
                 "CONFIG_INVALID",
                 "portable.host_dir_links",
-                "宿主目录联接名须为单个合法目录名，不得包含路径分隔符或 ..。",
+                "宿主目录联接名须为单个合法目录名，不得包含路径分隔符、尾随点/空格、.. 或 Shell 元字符。",
             ));
         }
         let lower = raw.to_ascii_lowercase();
-        if HOST_DIR_LINK_DENYLIST.contains(&lower.as_str()) {
+        let trimmed_lower = lower.trim_end_matches(['.', ' ']);
+        if HOST_DIR_LINK_DENYLIST.contains(&lower.as_str())
+            || HOST_DIR_LINK_DENYLIST.contains(&trimmed_lower)
+        {
             return Err(ConfigError::new(
                 "CONFIG_INVALID",
                 "portable.host_dir_links",
                 "禁止联接受隔离保护的目录（如 .gemini、AppData、Desktop、Documents、Downloads、.ssh）。",
             ));
         }
-        if matches!(lower.as_str(), "con" | "prn" | "aux" | "nul")
-            || (lower.len() == 4
-                && (lower.starts_with("com") || lower.starts_with("lpt"))
-                && (b'1'..=b'9').contains(&lower.as_bytes()[3]))
-        {
+        if is_reserved_windows_name(&lower) {
             return Err(ConfigError::new(
                 "CONFIG_INVALID",
                 "portable.host_dir_links",
                 "宿主目录联接名不能是 Windows 保留设备名。",
             ));
         }
-        if !seen.insert(lower) {
+        if !seen.insert(trimmed_lower.to_string()) {
             return Err(ConfigError::new(
                 "CONFIG_INVALID",
                 "portable.host_dir_links",
@@ -419,27 +601,41 @@ fn unlink_junction_only(link_path: &Path) -> Result<()> {
 #[cfg(windows)]
 fn create_junction(link_path: &Path, target_dir: &Path) -> Result<()> {
     use std::os::windows::process::CommandExt;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let status = Command::new("cmd.exe")
+    let ps_exe = std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(|sr| {
+            PathBuf::from(sr)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        })
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("powershell.exe"));
+    let output = Command::new(ps_exe)
         .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .args([
-            "/D",
-            "/C",
-            "mklink",
-            "/J",
-            &link_path.to_string_lossy(),
-            &target_dir.to_string_lossy(),
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "New-Item -ItemType Junction -Path $env:AG_LINK_PATH -Value $env:AG_LINK_TARGET -ErrorAction Stop | Out-Null",
         ])
+        .env("AG_LINK_PATH", link_path)
+        .env("AG_LINK_TARGET", target_dir)
         .status()
         .map_err(|_| {
             ConfigError::new(
                 "HOST_LINK_CREATE",
                 "portable.host_dir_links",
-                "无法调用 mklink 创建目录联接。",
+                "无法调用 PowerShell 创建目录联接。",
             )
         })?;
-    if !status.success() {
+    if !output.success() {
         return Err(ConfigError::new(
             "HOST_LINK_CREATE",
             "portable.host_dir_links",
@@ -456,6 +652,19 @@ fn create_junction(_link_path: &Path, _target_dir: &Path) -> Result<()> {
         "portable.host_dir_links",
         "目录联接仅支持 Windows。",
     ))
+}
+
+fn norm_path_cmp(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    let stripped = s
+        .strip_prefix(r"\\?\UNC\")
+        .map(|tail| format!(r"\\{tail}"))
+        .or_else(|| s.strip_prefix(r"\\?\").map(str::to_owned))
+        .unwrap_or_else(|| s.into_owned());
+    stripped
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
 }
 
 /// Synchronizes allowlisted junctions under `home` to matching directories under `host_profile`.
@@ -493,26 +702,47 @@ pub fn sync_host_dir_links(
     }
 
     let host_profile = host_profile_override.map(Path::to_path_buf).or_else(|| {
-        std::env::var_os("USERPROFILE")
+        std::env::var_os("AG_HOST_USERPROFILE")
             .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
             .map(PathBuf::from)
     });
 
+    let home_norm = norm_path_cmp(home);
+    let same_as_home = host_profile
+        .as_deref()
+        .is_some_and(|hp| norm_path_cmp(hp) == home_norm);
+
     for name in links {
         let link_path = home.join(name);
+        let existing_is_link = is_reparse_or_symlink(&link_path);
         let Some(ref hp) = host_profile else {
+            if existing_is_link {
+                active_managed.push(name.clone());
+            }
             warnings.push(format!("未检测到宿主 USERPROFILE，跳过目录联接：{name}"));
             continue;
         };
+        if same_as_home {
+            if existing_is_link {
+                active_managed.push(name.clone());
+            }
+            warnings.push(format!(
+                "宿主目录与便携主目录相同，已拒绝自引用联接：{name}"
+            ));
+            continue;
+        }
         let target = hp.join(name);
         let target_is_dir = fs::metadata(&target).is_ok_and(|m| m.is_dir());
         if !target_is_dir {
+            if existing_is_link {
+                active_managed.push(name.clone());
+            }
             warnings.push(format!("宿主目录不存在或不是目录，跳过联接：{name}"));
             continue;
         }
         if let Ok(meta) = fs::symlink_metadata(&link_path) {
-            let is_link = is_reparse_or_symlink(&link_path);
-            if is_link {
+            if existing_is_link {
                 active_managed.push(name.clone());
             } else if meta.is_dir() || meta.is_file() {
                 warnings.push(format!("便携目录已存在同名普通文件/目录，未覆盖：{name}"));

@@ -385,14 +385,18 @@ struct LegacyPanelTheme {
 
 /// One-time read fallback from legacy `panel-theme.json` when `[ui].theme` is absent in `config.toml`.
 pub fn apply_legacy_panel_theme(root: &Path, raw_toml: &str, settings: &mut Settings) {
+    let _ = apply_legacy_panel_theme_inner(root, raw_toml, settings);
+}
+
+fn apply_legacy_panel_theme_inner(root: &Path, raw_toml: &str, settings: &mut Settings) -> bool {
     let Ok(doc) = raw_toml
         .trim_start_matches('\u{feff}')
         .parse::<DocumentMut>()
     else {
-        return;
+        return false;
     };
     if doc.get("ui").and_then(|u| u.get("theme")).is_some() {
-        return;
+        return false;
     }
     let primary = owned_path(root, &settings.paths.state)
         .ok()
@@ -411,13 +415,14 @@ pub fn apply_legacy_panel_theme(root: &Path, raw_toml: &str, settings: &mut Sett
         };
         if pref.mode.eq_ignore_ascii_case("light") {
             settings.ui.theme = "light".into();
-            return;
+            return true;
         }
         if pref.mode.eq_ignore_ascii_case("dark") {
             settings.ui.theme = "dark".into();
-            return;
+            return true;
         }
     }
+    false
 }
 
 fn set_item_preserving_decor(table: &mut dyn TableLike, key: &str, item: Item) {
@@ -462,7 +467,7 @@ pub fn save_ui_preferences(
     let text = fs::read_to_string(&path)
         .map_err(|_| ConfigError::new("CONFIG_MISSING", "config.toml", "找不到配置文件。"))?;
     let mut settings = crate::parse(&text)?;
-    apply_legacy_panel_theme(root, &text, &mut settings);
+    let migrated_legacy_theme = apply_legacy_panel_theme_inner(root, &text, &mut settings);
     let mut ui = settings.ui;
 
     if let Some(v) = &patch.theme {
@@ -578,7 +583,7 @@ pub fn save_ui_preferences(
     }
     let table = doc["ui"].as_table_like_mut().expect("checked ui table");
 
-    if patch.theme.is_some() {
+    if patch.theme.is_some() || (migrated_legacy_theme && table.get("theme").is_none()) {
         set_str(table, "theme", &ui.theme);
     }
     if patch.protocol_filter.is_some() {

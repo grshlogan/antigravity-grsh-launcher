@@ -125,7 +125,7 @@ const WORKSPACE_DIRS: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct InitWorkspaceOptions {
     pub overwrite_scripts: bool,
 }
@@ -243,10 +243,65 @@ fn lexical_abs(dir: &Path) -> Result<PathBuf> {
     Ok(normalized)
 }
 
+fn strip_extended_prefix(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(tail) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{tail}"))
+    } else if let Some(tail) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(tail)
+    } else {
+        path
+    }
+}
+
+fn canonicalize_deepest_ancestor(path: &Path) -> PathBuf {
+    let mut existing = path.to_path_buf();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return path.to_path_buf();
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            return path.to_path_buf();
+        };
+        existing = parent.to_path_buf();
+    }
+    let Ok(canon) = fs::canonicalize(&existing) else {
+        return path.to_path_buf();
+    };
+    let mut rebuilt = strip_extended_prefix(canon);
+    for seg in tail.into_iter().rev() {
+        rebuilt.push(seg);
+    }
+    rebuilt
+}
+
+fn protected_variants(path: &Path) -> Vec<PathBuf> {
+    let mut out = vec![path.to_path_buf()];
+    let canon = canonicalize_deepest_ancestor(path);
+    if norm_cmp(&canon) != norm_cmp(path) {
+        out.push(canon);
+    }
+    out
+}
+
 /// Strict safety check ensuring `--init` never writes into OS roots, system folders,
 /// user shell roots, reparse chains, or folders containing unrelated files.
 pub fn check_init_target_safety(dir: &Path) -> Result<PathBuf> {
     let lexical = lexical_abs(dir)?;
+    for part in lexical.components() {
+        if let Component::Normal(seg) = part {
+            let s = seg.to_string_lossy();
+            if s.ends_with('.') || s.ends_with(' ') {
+                return Err(ConfigError::new(
+                    "INIT_UNSAFE_DIR",
+                    "root",
+                    "初始化目标路径包含尾随点或尾随空格，已拒绝操作。",
+                ));
+            }
+        }
+    }
     for ancestor in lexical.ancestors() {
         if is_reparse_or_symlink(ancestor) {
             return Err(ConfigError::new(
@@ -256,7 +311,13 @@ pub fn check_init_target_safety(dir: &Path) -> Result<PathBuf> {
             ));
         }
     }
-    if is_fs_root(&lexical) {
+    let canonical = canonicalize_deepest_ancestor(&lexical);
+    let candidate_paths = if norm_cmp(&canonical) == norm_cmp(&lexical) {
+        vec![lexical.clone()]
+    } else {
+        vec![lexical.clone(), canonical]
+    };
+    if candidate_paths.iter().any(|c| is_fs_root(c)) {
         return Err(ConfigError::new(
             "INIT_UNSAFE_DIR",
             "root",
@@ -270,14 +331,18 @@ pub fn check_init_target_safety(dir: &Path) -> Result<PathBuf> {
         "ProgramFiles(x86)",
         "ProgramData",
     ] {
-        if let Some(val) = std::env::var_os(env_key).filter(|v| !v.is_empty())
-            && is_same_or_under(&lexical, Path::new(&val))
-        {
-            return Err(ConfigError::new(
-                "INIT_UNSAFE_DIR",
-                "root",
-                "禁止在系统目录或其子目录初始化工作区。",
-            ));
+        if let Some(val) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+            let protected = protected_variants(Path::new(&val));
+            if candidate_paths
+                .iter()
+                .any(|cand| protected.iter().any(|p| is_same_or_under(cand, p)))
+            {
+                return Err(ConfigError::new(
+                    "INIT_UNSAFE_DIR",
+                    "root",
+                    "禁止在系统目录或其子目录初始化工作区。",
+                ));
+            }
         }
     }
     let mut exact_protected = Vec::new();
@@ -286,14 +351,16 @@ pub fn check_init_target_safety(dir: &Path) -> Result<PathBuf> {
             let p = PathBuf::from(val);
             if env_key == "USERPROFILE" {
                 for sub in ["Desktop", "Documents", "Downloads"] {
-                    exact_protected.push(p.join(sub));
+                    exact_protected.extend(protected_variants(&p.join(sub)));
                 }
             }
-            exact_protected.push(p);
+            exact_protected.extend(protected_variants(&p));
         }
     }
-    let lex_norm = norm_cmp(&lexical);
-    if exact_protected.iter().any(|p| norm_cmp(p) == lex_norm) {
+    if candidate_paths.iter().any(|cand| {
+        let cand_norm = norm_cmp(cand);
+        exact_protected.iter().any(|p| norm_cmp(p) == cand_norm)
+    }) {
         return Err(ConfigError::new(
             "INIT_UNSAFE_DIR",
             "root",
@@ -332,6 +399,7 @@ pub fn initialize_workspace(
     let root = check_init_target_safety(target)?;
     fs::create_dir_all(&root)
         .map_err(|_| ConfigError::new("FILE_WRITE", "root", "无法创建工作区根目录。"))?;
+    crate::profile::reject_reparse(&root, &root.join(".local").join("control.lock"))?;
     let _guard = control_lock(&root, 2000)?;
 
     let mut created_dirs = Vec::new();
@@ -381,6 +449,12 @@ pub fn initialize_workspace(
         let expected_sha = hash_bytes(script.bytes);
 
         if !dest.exists() {
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).map_err(|_| {
+                    ConfigError::new("FILE_WRITE", script.rel_path, "无法创建内嵌脚本目录。")
+                })?;
+                crate::profile::reject_reparse(&root, parent)?;
+            }
             atomic_write(&dest, script.bytes)?;
             let actual = hash_file(&dest)?;
             if actual != expected_sha {
@@ -409,6 +483,12 @@ pub fn initialize_workspace(
             .get(script.rel_path)
             .is_some_and(|recorded| recorded == &current_sha);
         if opts.overwrite_scripts || was_unmodified_managed {
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).map_err(|_| {
+                    ConfigError::new("FILE_WRITE", script.rel_path, "无法创建内嵌脚本目录。")
+                })?;
+                crate::profile::reject_reparse(&root, parent)?;
+            }
             atomic_write(&dest, script.bytes)?;
             let actual = hash_file(&dest)?;
             if actual != expected_sha {

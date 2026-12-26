@@ -409,7 +409,7 @@ impl Context {
             .portable_home_dir()?
             .map(|home| home.join("AppData").join("Roaming").join("Antigravity")))
     }
-    pub(crate) fn ensure_portable_dirs(&self) -> Result<Option<PathBuf>> {
+    pub(crate) fn ensure_portable_dirs(&mut self) -> Result<Option<PathBuf>> {
         let Some(home) = self.portable_home_dir()? else {
             return Ok(None);
         };
@@ -435,17 +435,41 @@ impl Context {
             })?;
             crate::profile::reject_reparse(&self.root, &dir)?;
         }
-        crate::portable_shell::sync_shell_host_home_profiles(
+        match crate::portable_shell::sync_shell_host_home_profiles(
             Some(&self.root),
             &home,
             self.effective.portable.restore_shell_host_home,
-        )?;
-        let _ = crate::portable_shell::sync_host_dir_links(
+        ) {
+            Ok(warns) => {
+                for w in warns {
+                    self.warnings.push(json!({
+                        "code": "PORTABLE_SHELL_SYNC_WARN",
+                        "message": w,
+                    }));
+                }
+            }
+            Err(err) => {
+                self.warn_on_error("PORTABLE_SHELL_SYNC_FAILED", Err(err));
+            }
+        }
+        match crate::portable_shell::sync_host_dir_links(
             Some(&self.root),
             &home,
             &self.effective.portable.host_dir_links,
             None,
-        )?;
+        ) {
+            Ok(warns) => {
+                for w in warns {
+                    self.warnings.push(json!({
+                        "code": "PORTABLE_LINK_SKIPPED",
+                        "message": w,
+                    }));
+                }
+            }
+            Err(err) => {
+                self.warn_on_error("PORTABLE_LINK_SYNC_FAILED", Err(err));
+            }
+        }
         Ok(Some(home))
     }
     pub(crate) fn portable_env_vars(&self) -> Result<Vec<(String, String)>> {

@@ -262,9 +262,10 @@ impl Context {
                 "App 代理端口不属于受管理核心。",
             ));
         }
-        let executable = Path::new(&self.effective.paths.app);
+        let executable = std::path::PathBuf::from(&self.effective.paths.app);
         let directory = executable
             .parent()
+            .map(Path::to_path_buf)
             .ok_or_else(|| ConfigError::new("APP_PATH", "app", "App 路径没有父目录。"))?;
         let mut args = vec![
             "--remote-debugging-port=0".into(),
@@ -301,7 +302,8 @@ impl Context {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        let child = win32::spawn_retained_with_env(executable, &args, directory, false, &env_refs)?;
+        let child =
+            win32::spawn_retained_with_env(&executable, &args, &directory, false, &env_refs)?;
         let app = child.process.clone();
         if let Err(error) = self.write_identity(Kind::App, &app, extra_identity) {
             self.cleanup_identity_failure(

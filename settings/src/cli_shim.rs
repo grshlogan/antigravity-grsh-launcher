@@ -326,6 +326,35 @@ pub fn build_portable_env_vars(home: &Path, settings: &Settings) -> Vec<(String,
     crate::portable_shell::build_portable_env_vars(home, settings)
 }
 
+/// Non-blocking portable shell profile & allowlisted junction sync used by `ag-cli.exe` launch.
+/// Never hard-aborts CLI launch on unsupported profile encodings, corrupted sentinels, or
+/// optional junction errors; returns human-readable warnings instead.
+pub fn sync_portable_extras_nonfatal(
+    project_root: Option<&Path>,
+    home_abs: &Path,
+    settings: &Settings,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    match crate::portable_shell::sync_shell_host_home_profiles(
+        project_root,
+        home_abs,
+        settings.portable.restore_shell_host_home,
+    ) {
+        Ok(w) => warnings.extend(w),
+        Err(err) => warnings.push(format!("[{}] {}", err.code, err.message)),
+    }
+    match crate::portable_shell::sync_host_dir_links(
+        project_root,
+        home_abs,
+        &settings.portable.host_dir_links,
+        None,
+    ) {
+        Ok(w) => warnings.extend(w),
+        Err(err) => warnings.push(format!("[{}] {}", err.code, err.message)),
+    }
+    warnings
+}
+
 pub fn build_proxy_env_vars(app_port: u16) -> Vec<(String, String)> {
     let proxy = format!("socks5://127.0.0.1:{app_port}");
     vec![
@@ -353,6 +382,7 @@ pub struct PreparedCliLaunch {
     pub cli_force_auth_code: bool,
     pub cli_token_file_present: bool,
     pub auth_action: CliAuthAction,
+    pub warnings: Vec<String>,
 }
 
 fn flag_takes_value(flag: &str) -> bool {
@@ -590,35 +620,20 @@ pub fn prepare_cli_launch_with_options(
     }
 
     let mut env_vars = build_proxy_env_vars(app_port);
+    let mut warnings = Vec::new();
     let portable_home = if let Some(home_abs) = explicit_home_abs {
         ensure_portable_dir_tree(None, &home_abs)?;
-        crate::portable_shell::sync_shell_host_home_profiles(
-            None,
-            &home_abs,
-            settings.portable.restore_shell_host_home,
-        )?;
-        let _ = crate::portable_shell::sync_host_dir_links(
-            None,
-            &home_abs,
-            &settings.portable.host_dir_links,
-            None,
-        )?;
+        warnings.extend(sync_portable_extras_nonfatal(None, &home_abs, &settings));
         env_vars.extend(build_portable_env_vars(&home_abs, &settings));
         Some(home_abs)
     } else if settings.portable.enabled {
         let home_abs = owned_path(&root_abs, &settings.portable.home_dir)?;
         ensure_portable_dir_tree(Some(&root_abs), &home_abs)?;
-        crate::portable_shell::sync_shell_host_home_profiles(
+        warnings.extend(sync_portable_extras_nonfatal(
             Some(&root_abs),
             &home_abs,
-            settings.portable.restore_shell_host_home,
-        )?;
-        let _ = crate::portable_shell::sync_host_dir_links(
-            Some(&root_abs),
-            &home_abs,
-            &settings.portable.host_dir_links,
-            None,
-        )?;
+            &settings,
+        ));
         env_vars.extend(build_portable_env_vars(&home_abs, &settings));
         Some(home_abs)
     } else {
@@ -656,6 +671,7 @@ pub fn prepare_cli_launch_with_options(
         cli_force_auth_code: settings.portable.cli_force_auth_code,
         cli_token_file_present,
         auth_action,
+        warnings,
     })
 }
 
