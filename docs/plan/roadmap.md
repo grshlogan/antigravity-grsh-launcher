@@ -1,6 +1,6 @@
 # Project Roadmap
 
-Status: `in_progress` (`v0.8.1` delivered and verified in Git with `A001-Review-R04 PASS` + live portable dual-client validation; `v0.8.2+` backlog next). Maintainer: `A001`; module owners: `A002` (`gui/`) and `A003` (`settings/`, `script/`, `tools/`); final acceptor: user. This document consolidates the completed documentation-bootstrap plan, the App deployment closure plan, the completed `v0.8.0`–`v0.8.1` milestones, and the `v0.8.2+` backlog. It does not grant new host-network or account authorization.
+Status: `in_progress` (`v0.8.2` delivered and verified in Git with `A001-Review-R07 PASS` + empty-folder live preview; `v0.8.3+` backlog next). Maintainer: `A001`; module owners: `A002` (`gui/`) and `A003` (`settings/`, `script/`, `tools/`); final acceptor: user. This document consolidates the completed documentation-bootstrap plan, the App deployment closure plan, the completed `v0.8.0`–`v0.8.2` milestones, and the `v0.8.3+` backlog. It does not grant new host-network or account authorization.
 
 ## 1. Completed Foundation: Documentation Architecture
 
@@ -62,15 +62,18 @@ Informed by [portable-home-analysis.md](../research/portable-home-analysis.md), 
 2. **Per-Account Independent Solo Timelines & Dual-Track Pool Capacity**: Removed cross-account calibration (`solo_account_calibrated`); added per-account `fingerprint_zero` / flexible ISO start, `unbounded` ongoing solo end, `add`/`update`/`close_active`/`remove`, editable shared weekly reference (`$2,400` Ultra default) separated from solo WLS fit, `exact_solo` bar display, and zero-usage anomaly alerts.
 3. **`R02` Polish Closure**: Closed all `9/9` deferred `A001-Review-R02` items; see [v0.8.1.md](../release/v0.8.1.md).
 
-## 5. Planned Next Milestone: `v0.8.2+` Backlog (`planned`)
+## 5. Delivered Milestone: `v0.8.2` Perf/Memory Overhaul, Cold-Start Onboarding & Unified `[ui]` Preferences (`verified`, `A001-Review-R07 PASS`)
+
+1. **Full-stack performance & memory governance (`B08` + `B09` + `B10`)**: Removed duplicate `OnceLock` decompressed font retention, narrowed icon assets (`icon_assets!`), replaced `80 ms` polling with Waker `event_channel` + visibility gating + 2-thread `BlockingWorker`, cached chart derivations & isolated hover/TTL views with `PathBuilder`/`canvas()`, added persistent `DatabaseSync` + WAL-aware zero-write idle skip + SQL aggregates + throttled `overlay.js`, and deduplicated backend process/listener scans.
+2. **Cold-start onboarding, `[ui]` prefs, portable shell & hotspot fixes (`B08` + `B11` + `B12`)**: Added `InitializeWorkspace` / `ag-cli --init` embedding all 17 MIT runtime scripts with SHA-256 manifest, `SaveUiPreferences` (`[ui]` TOML persistence), `DeleteUsageQuotaSnapshot` (**67 Actions** total), portable host-shell home restoration (UTF-16LE/non-UTF-8/sentinel safe) + injection-safe allowlist junctions, `550K` context baseline + `#usage-sessions-range-badge`, Hotspot MTU 1500 / `198.18.0.1/30` SSOT / read-only diagnostics, and full `R04`/`R05`/`R06` closures; see [v0.8.2.md](../release/v0.8.2.md).
+
+## 6. Planned Next Milestone: `v0.8.3+` Backlog (`planned`)
 
 Informed by [perf-memory-and-ecosystem-audit.md](../research/perf-memory-and-ecosystem-audit.md):
 
-1. **`A001-Review-R04` non-blocking follow-ups**: Fix `R04-F01` (non-UTC+8 Solo Window modal preset/edit prefill timezone symmetry) and `R04-N01`–`R04-N03` polish items.
-2. **Performance, memory & rendering overhaul (`P0`–`P2`)**: Drop duplicate `OnceLock` font buffer (`gui/src/assets.rs`) and evaluate external/system fonts (`~140.6 MiB` private font RAM); fix `langpack-host.mjs` / `script/usage/index.mjs` 5 s triple full-DB reload (persistent `DatabaseSync`, metadata-only fast path, `walMtimeMs + walSize` cache key, single-session SQL aggregates, throttled `overlay.js`); deduplicate `control.rs` triple `win32::processes()` / `listeners()` / `/proxies` scans; replace `80 ms` `_poller` with event wakeup and pause hidden timers; cache derived data & isolate hover/TTL `Entity` views in `usage_charts.rs` with batched `PathBuilder`, `canvas` heatmap/trend bars, and `icon_assets!`. Evaluate `gpui-kit 1.1.0+` (`gpui 0.3.0`) migration as a separate isolated milestone.
-3. **Native event-driven hooks & optional `agy-family` companion**: Keep `agy-family` strictly optional and external (never mandatory or bundled). Add native launcher-owned `Stop`/`PreInvocation` hooks + single-row coalescing `pending` queue + `statusLine` passive capture to replace blind `5 min` polling; add read-only companion detection, double-probe warning, migration-wizard hook exclusions, optional loopback HTTP/`mixed` proxy listener evaluation, and an optional visualization card when `agy-family` is installed.
-4. **Usage calibration, maintenance & UI/cold-start items**: Evaluate calibrating `Pro` default weekly reference (`~$133–$139` observed on `gemini-4-helium` vs `$400` default) and add single-snapshot deletion by ID, alongside empty-folder cold-start onboarding, fixed `550K` context chart baseline, `[ui]` `config.toml` preference persistence, portable host-shell restoration, and Hotspot MTU/DNS/cleanup fixes.
-5. **Guided host-to-portable `.gemini` copy-only wizard**: Strict idle-process/WAL gate, credential-excluding allowlist copy (host untouched as rollback), SHA-256 + SQLite integrity check, and atomic `[portable].enabled` switch.
+1. **`gpui-kit 1.1.0+` (`gpui 0.3.0`) upgrade**: Already validated zero-source-change on an isolated branch (`coding/A002-gpui-kit-upgrade`); complete live dual-theme visual & Windows UIA verification before integration.
+2. **Native event-driven hooks & optional `agy-family` companion**: Keep `agy-family` strictly optional and external (never mandatory or bundled). Add native launcher-owned `Stop`/`PreInvocation` hooks + single-row coalescing `pending` queue + `statusLine` passive capture to replace blind polling; add read-only companion detection, double-probe warning, migration-wizard hook exclusions, optional loopback HTTP/`mixed` proxy listener evaluation, and an optional visualization card when `agy-family` is installed.
+3. **Calibration, migration wizard & structural hygiene**: Evaluate calibrating `Pro` default weekly reference (`~$133–$139` observed on `gemini-4-helium` vs `$400` default), guided host-to-portable `.gemini` copy-only wizard, dedicated zero-behavior-change splits for legacy god-files, and `6 GHz` hotspot support once upstream Windows/driver regulatory paths are viable.
 
 ### Stop Conditions
 

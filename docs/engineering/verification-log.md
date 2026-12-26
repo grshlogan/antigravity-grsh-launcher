@@ -132,6 +132,13 @@ Independent session `Review-R10` audited `159` frozen managed files (`MANIFEST_S
 - Atomic root replacement: `Antigravity-Control.exe` updated to PE **`0.7.4`** (`57,581,568` B, SHA-256 `76953809589203F0D24A2F564844A7449406E7654ACBA2965C56333E64FE6791`); backup of `0.7.3` retained in `backups/v0.7.4-pre-replace-20261221/manifest.json`.
 - Post-replace read-only smoke: `--status`, `GetHotspot`, `ValidateSettings`, `GetSettings` (`quota_probe_interval_min = 5`), and `GetUsageLedger` (`truncated_by_pool_cap: true`) all exited `0`; `RecordUsageQuotaSnapshot` rejected (exit `1`); running core, App `2.42.0`, langpack `v1.13.0`, hotspot, `config.toml`, and `usage-ledger.json` untouched. See [v0.7.4.md](../release/v0.7.4.md).
 
+## `A001-Review-R07` & `v0.8.2` Delivery (2026-12-26)
+
+Independent reviews `A001-Review-R05` (`FAIL`, Wave 1 `B08`–`B10`) -> `A001-Review-R06` (`FAIL`, combined `B08`–`B12`; `5/5` `R05` closed, `B12` `0` blockers, `2` P1 + `3` P2 + `2` P3 in `B11`) -> **`A001-Review-R07` (`PASS`, `0` blockers)** verified all `7/7` `R06` closures via OCR + `9/9` line-by-line review + `4` multi-step invariant traces:
+
+- Automated offline gates: **`487` tests green (`0` failed, `0` skipped)** (`settings/` `249/249`, Node `16/16` syntax + `86/86` tests across 5 suites, `gui/` `152/152` default / `151/151` `--no-default-features`), `fmt` & dual-feature `clippy -D warnings` exit `0`, dual-variant same-source bare-EXE cold-start smoke (`sarasa` + `nofonts`) exit `0`.
+- Live empty-folder preview launch confirmed clean cold-start onboarding window with zero pre-confirmation disk writes and `152.7 MB` Private RAM (down from `227.5 MB` in `v0.8.1`). See [v0.8.2.md](../release/v0.8.2.md).
+
 ## Uncovered Live Scope
 
-Long-duration headless `5`-minute background quota polling after closing the panel, live `agy usage --json` solo-window linear convergence, physical adapter `ResetHotspot` transitions, residential-exit public connectivity recovery, and full-protocol App `2.42.0` leak testing remain outside automated checks.
+Long-duration headless `5`-minute background quota polling after closing the panel, live `agy usage --json` solo-window linear convergence, physical adapter `ResetHotspot` transitions, live Windows Mobile Hotspot / Mihomo `v1.19.34` data-plane traffic, live portable child-shell E2E inside `Antigravity.exe`, residential-exit public connectivity recovery, and full-protocol App `2.42.0` leak testing remain outside automated checks.
